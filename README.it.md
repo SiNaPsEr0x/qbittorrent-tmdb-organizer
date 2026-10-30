@@ -17,7 +17,7 @@ automaticamente il tipo di contenuto e sceglie `FILM/` oppure `SERIE/`.
 
 ### ⭐ `tmdb_prepare.py` — Consigliato
 
-Viene eseguito **prima** che il download inizi. Imposta subito la cartella corretta in qBittorrent, quindi il file viene scaricato **direttamente nella destinazione finale** senza spostamenti successivi.
+Viene eseguito quando aggiungi un torrent. Con l’avvio automatico disabilitato, imposta la cartella corretta prima di avviare il download, così il file viene scaricato **direttamente nella destinazione finale**. Se il torrent è già partito, lo script richiede l’arresto e ne attende la conferma prima di cambiarne il percorso.
 
 **Vantaggi:**
 - Nessuno spostamento file dopo il download
@@ -42,19 +42,19 @@ Viene eseguito **dopo** il download. Sposta i file già scaricati nelle cartelle
 ## ✨ Come funziona `tmdb_prepare.py`
 
 ```
-1. Aggiungi il torrent nella cartella di ingresso predefinita
+1. Aggiungi il torrent fermo/in pausa nella cartella di ingresso predefinita
          ↓
 2. qBittorrent scatta "Run on torrent added" → lancia tmdb_prepare.py
          ↓
-3. Pulizia automatica delle cartelle vuote lasciate da torrent cancellati
+3. Conferma l’arresto del torrent, poi pulisce le vecchie cartelle vuote
          ↓
 4. Lo script riconosce gli indicatori di episodio/stagione o usa la ricerca combinata TMDB
          ↓
 5. Sceglie FILM o SERIE e crea la cartella finale
          ↓
-6. Imposta il percorso in qBittorrent prima che inizi il download
+6. Imposta il percorso e attende conferma della destinazione e dello stato fermo
          ↓
-7. qBittorrent scarica direttamente nella cartella giusta
+7. Avvia il torrent nella destinazione confermata
          ↓
 8. Recheck nativo di completamento — solo quello, nient'altro
 ```
@@ -147,6 +147,22 @@ export QB_PASS="password"
 ```
 python3 /percorso/tmdb_prepare.py --hash %I
 ```
+
+**Aggiungi i nuovi torrent già fermi/in pausa** (disabilita l’avvio automatico).
+L’evento di aggiunta non impedisce a qBittorrent di iniziare il download prima
+che lo script venga eseguito. Lo script avvia i torrent gestiti dopo aver preparato
+la destinazione; quelli fuori dalle cartelle configurate vengono ignorati e vanno
+avviati separatamente.
+
+Lo script attende tre letture consecutive dello stato fermo/in pausa, distanziate
+di un secondo, e conferma il `save_path` finale prima dell’avvio. Non avvia durante
+lo stato `moving` o le verifiche e salta `setLocation` se il percorso è già corretto.
+Ogni attesa ha un limite di 120 secondi (`QB_STATE_TIMEOUT`); errori, torrent non più
+presente o destinazione non confermata impediscono l’invio del comando di avvio.
+La cartella temporanea dei download incompleti può differire dal percorso finale.
+
+Questi controlli riducono la sovrapposizione delle operazioni; non risolvono un
+conflitto reale con file esistenti né impediscono attività precedenti allo script.
 
 ### tmdb_organizer.py — Uso manuale o migrazione
 

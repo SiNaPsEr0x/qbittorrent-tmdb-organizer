@@ -36,6 +36,10 @@ FILM_DIR = os.environ.get("FILM_DIR", "/percorso/alla/tua/cartella/FILM")
 SERIE_DIR = os.environ.get("SERIE_DIR", "/percorso/alla/tua/cartella/SERIE")
 CLEANUP_MIN_AGE = 300
 START_AFTER_SET = True
+# Le API accettano i comandi prima che le operazioni siano completate.
+QB_STATE_TIMEOUT = 120
+QB_POLL_INTERVAL = 1
+QB_STABLE_POLLS = 3
 # ============================================================================
 
 
@@ -317,6 +321,7 @@ def qb_major_version(version):
 def qb_pause(hash_, app_version):
     method = 'stop' if qb_major_version(app_version) >= 5 else 'pause'
     qb_post(f"/api/v2/torrents/{method}", {"hashes": hash_})
+    wait_torrent_stopped(hash_)
 
 
 def qb_start(hash_, app_version):
@@ -340,6 +345,40 @@ def get_torrent_by_hash(hash_, attempts=10):
     return None
 
 
+def wait_torrent_stopped(hash_, expected_path=None):
+    """Attende arresto e percorso confermati in piu' letture consecutive.
+
+    Non basta HTTP 200: setLocation puo' aver solo accodato lo spostamento.
+    save_path e' la destinazione configurata; download_path puo' invece
+    essere una cartella temporanea e non va confrontata con expected_path.
+    """
+    deadline = time.monotonic() + QB_STATE_TIMEOUT
+    stopped_states = {'pausedDL', 'pausedUP', 'stoppedDL', 'stoppedUP'}
+    stable = 0
+    last_state = 'sconosciuto'
+    last_path = ''
+    while time.monotonic() < deadline:
+        torrent = get_torrent_by_hash(hash_, attempts=1)
+        if torrent is None:
+            raise RuntimeError('torrent non piu\' presente in qBittorrent')
+        last_state = torrent.get('state', '')
+        last_path = torrent.get('save_path', '')
+        if last_state in {'error', 'missingFiles', 'unknown'}:
+            raise RuntimeError(f'qBittorrent segnala lo stato {last_state}')
+        path_ok = expected_path is None or same_path(last_path, expected_path)
+        if last_state in stopped_states and path_ok:
+            stable += 1
+            if stable >= QB_STABLE_POLLS:
+                return torrent
+        else:
+            stable = 0
+        time.sleep(QB_POLL_INTERVAL)
+    raise RuntimeError(
+        f'attesa qBittorrent scaduta dopo {QB_STATE_TIMEOUT}s '
+        f'(stato={last_state}, percorso={last_path!r}); '
+        'nessun comando di avvio inviato')
+
+
 def _http_error_detail(error):
     labels = {
         400: "percorso di destinazione vuoto",
@@ -356,6 +395,12 @@ def _http_error_detail(error):
 
 def relocate_torrent(hash_, dst_dir, app_version, start_after_set=True):
     try:
+        torrent = wait_torrent_stopped(hash_)
+    except (urllib.error.URLError, OSError, RuntimeError, ValueError) as error:
+        print(f"ERRORE Verifica arresto torrent fallita: {error}")
+        return False
+
+    try:
         os.makedirs(dst_dir, exist_ok=True)
         if not os.path.isdir(dst_dir) or not os.access(dst_dir, os.W_OK):
             raise OSError("la destinazione non e' una cartella scrivibile")
@@ -364,14 +409,17 @@ def relocate_torrent(hash_, dst_dir, app_version, start_after_set=True):
         return False
 
     try:
-        qb_post(
-            "/api/v2/torrents/setLocation",
-            {"hashes": hash_, "location": dst_dir})
+        # Evita un nuovo spostamento se la destinazione e' gia' corretta.
+        if not same_path(torrent.get('save_path', ''), dst_dir):
+            qb_post(
+                "/api/v2/torrents/setLocation",
+                {"hashes": hash_, "location": dst_dir})
+        wait_torrent_stopped(hash_, expected_path=dst_dir)
     except urllib.error.HTTPError as error:
         print(f"ERRORE setLocation fallito: {_http_error_detail(error)}")
         return False
-    except (urllib.error.URLError, OSError) as error:
-        print(f"ERRORE setLocation fallito: {error}")
+    except (urllib.error.URLError, OSError, RuntimeError, ValueError) as error:
+        print(f"ERRORE Destinazione non confermata: {error}")
         return False
 
     if start_after_set:
@@ -428,7 +476,7 @@ def main(argv=None):
     if route != 'skip':
         try:
             qb_pause(hash_, app_version)
-        except (urllib.error.URLError, OSError, ValueError) as error:
+        except (urllib.error.URLError, OSError, RuntimeError, ValueError) as error:
             print(f"ERRORE Impossibile mettere in pausa il torrent: {error}")
             return 1
 

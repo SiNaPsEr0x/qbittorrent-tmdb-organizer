@@ -17,7 +17,7 @@ media type and selects `MOVIES/` or `SERIES/`.
 
 ### ⭐ `tmdb_prepare.py` — Recommended
 
-Runs **before** the download starts. Sets the correct folder in qBittorrent immediately, so the file is downloaded **directly to its final destination** with no subsequent moves.
+Runs when a torrent is added. With automatic starting disabled, it sets the correct folder before starting the download, so the file is downloaded **directly to its final destination**. If the torrent has already started, the script requests a stop and waits for confirmation before changing its location.
 
 **Advantages:**
 - No file move after download
@@ -42,19 +42,19 @@ Runs **after** the download. Moves already-downloaded files into the correct fol
 ## ✨ How `tmdb_prepare.py` works
 
 ```
-1. Add the torrent to the default inbox
+1. Add the torrent stopped/paused to the default inbox
          ↓
 2. qBittorrent fires "Run on torrent added" → launches tmdb_prepare.py
          ↓
-3. Automatic cleanup of empty folders left by deleted torrents
+3. Confirm the torrent is stopped, then clean up old empty folders
          ↓
 4. Script detects episode/season markers or uses TMDB multi-search
          ↓
 5. Selects MOVIES or SERIES and creates the final folder
          ↓
-6. Sets the path in qBittorrent before the download starts
+6. Set the path and wait for the destination and stopped state to be confirmed
          ↓
-7. qBittorrent downloads directly into the correct folder
+7. Start the torrent in the confirmed destination
          ↓
 8. Native completion recheck — just that, nothing else
 ```
@@ -147,6 +147,21 @@ export QB_PASS="password"
 ```
 python3 /path/to/tmdb_prepare.py --hash %I
 ```
+
+**Add new torrents in the stopped/paused state** (disable automatic starting).
+The torrent-added hook does not block qBittorrent from starting a download before
+the script runs. The script starts handled torrents after preparing their destination;
+torrents outside the configured folders are ignored and must be started separately.
+
+The script waits for three consecutive stopped/paused status readings, one second
+apart, and confirms the final `save_path` before starting. It does not start while
+qBittorrent reports `moving` or checking states, and skips `setLocation` when the
+path is already correct. Each wait has a 120-second timeout (`QB_STATE_TIMEOUT`);
+errors, a missing torrent, or an unconfirmed destination prevent the start command.
+A temporary incomplete-download folder may differ from the final save path.
+
+These checks reduce overlapping operations; they do not resolve an actual
+existing-file conflict or prevent activity before the hook starts.
 
 ### tmdb_organizer.py — Manual use or migration
 

@@ -122,7 +122,8 @@ class QbittorrentApiTests(unittest.TestCase):
         self.assertEqual(post_request.get_method(), "POST")
 
     def test_version_specific_pause_and_start_endpoints(self):
-        with mock.patch.object(prepare, "qb_post") as post:
+        with mock.patch.object(prepare, "qb_post") as post, \
+                mock.patch.object(prepare, "wait_torrent_stopped", return_value={"save_path": "/old"}):
             prepare.qb_pause("abc", "v5.2.3")
             prepare.qb_start("abc", "v5.2.3")
             prepare.qb_pause("abc", "v4.6.7")
@@ -159,7 +160,8 @@ class QbittorrentApiTests(unittest.TestCase):
                     status, "failure", {}, io.BytesIO(b"failure"))
                 with mock.patch.object(
                         prepare, "qb_post", side_effect=error), \
-                        mock.patch.object(prepare, "qb_start") as start:
+                        mock.patch.object(prepare, "qb_start") as start, \
+                        mock.patch.object(prepare, "wait_torrent_stopped", return_value={"save_path": "/old"}):
                     success = prepare.relocate_torrent(
                         "abc", destination, "v5.2.3")
                 self.assertFalse(success)
@@ -169,7 +171,8 @@ class QbittorrentApiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             destination = os.path.join(tmp, "destination")
             with mock.patch.object(prepare, "qb_post") as post, \
-                    mock.patch.object(prepare, "qb_start") as start:
+                    mock.patch.object(prepare, "qb_start") as start, \
+                        mock.patch.object(prepare, "wait_torrent_stopped", return_value={"save_path": "/old"}):
                 success = prepare.relocate_torrent(
                     "abc", destination, "v5.2.3")
 
