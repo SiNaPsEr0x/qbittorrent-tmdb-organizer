@@ -24,20 +24,28 @@ class ClassificationTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertTrue(prepare.has_series_marker(name))
 
-    def test_auto_series_marker_uses_tv_search_and_fallback(self):
+    def test_auto_series_marker_uses_tv_search(self):
         calls = []
 
-        def no_result(title, year, media):
+        def found(title, year, media):
             calls.append((title, year, media))
-            return None, None
+            return "Serie Esempio", "2019"
 
         result = prepare.classify_torrent(
-            "Example.Show.S01E02.1080p.mkv", "auto", no_result)
+            "Example.Show.S01E02.1080p.mkv", "auto", found)
 
         self.assertEqual(result.media, "tv")
-        self.assertEqual(result.folder_name, "Example Show")
-        self.assertEqual(result.source, "FALLBACK")
+        self.assertEqual(result.folder_name, "Serie Esempio")
+        self.assertEqual(result.source, "TMDB")
         self.assertEqual(calls, [("Example Show", None, "tv")])
+
+    def test_no_fallback_when_tmdb_finds_nothing(self):
+        for route in ("auto", "tv", "movie"):
+            with self.subTest(route=route):
+                result = prepare.classify_torrent(
+                    "Example.Show.S01E02.1080p.mkv", route,
+                    specific_search=lambda title, year, media: (None, None))
+                self.assertIsNone(result)
 
     def test_auto_movie_from_multi_search(self):
         calls = []
@@ -72,7 +80,7 @@ class ClassificationTests(unittest.TestCase):
     def test_manual_path_remains_authoritative(self):
         result = prepare.classify_torrent(
             "Show.S01E02.mkv", "movie",
-            specific_search=lambda title, year, media: (None, None))
+            specific_search=lambda title, year, media: ("Titolo", "2020"))
         self.assertEqual(result.media, "movie")
 
     def test_multi_result_filters_people_and_prefers_year(self):
@@ -197,7 +205,7 @@ class QbittorrentApiTests(unittest.TestCase):
                 get_torrent_by_hash=mock.DEFAULT,
                 route_for_path=mock.DEFAULT,
                 qb_pause=mock.DEFAULT,
-                cleanup_empty_folders=mock.DEFAULT,
+                cleanup_folders=mock.DEFAULT,
                 classify_torrent=mock.DEFAULT,
                 relocate_torrent=mock.DEFAULT) as patched:
             patched["qb_versions"].return_value = ("v5.2.3", "2.15.0")
@@ -212,7 +220,99 @@ class QbittorrentApiTests(unittest.TestCase):
         patched["relocate_torrent"].assert_not_called()
 
 
-class CleanupEmptyFoldersTests(unittest.TestCase):
+class NamingTests(unittest.TestCase):
+    def test_series_title_drops_year(self):
+        cases = {
+            "Show.Name.2024.S01.1080p": "Show Name",
+            "Show Name (2019) S02E01": "Show Name",
+            "Show.Name.2x05.720p": "Show Name",
+            "[Grp] Show Name - Season 3": "Show Name",
+            "1883.S01E01.1080p": "1883",
+        }
+        for name, expected in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(prepare.clean_title(name, True), expected)
+
+    def test_tv_search_uses_year_only_as_preference(self):
+        sent = []
+        results = [
+            {"name": "Show", "first_air_date": "2010-01-01"},
+            {"name": "Show", "first_air_date": "2024-02-02"},
+        ]
+
+        def fake_get(path, params):
+            sent.append(dict(params))
+            return {"results": results}
+
+        with mock.patch.object(prepare, "_tmdb_get", side_effect=fake_get):
+            self.assertEqual(
+                prepare.search_tmdb("Show", "2024", "tv"), ("Show", "2024"))
+            # stagione 3 di una serie iniziata nel 2010: trovata lo stesso
+            self.assertEqual(
+                prepare.search_tmdb("Show", "2023", "tv"), ("Show", "2010"))
+            prepare.search_tmdb("Film", "2020", "movie")
+
+        self.assertNotIn("first_air_date_year", sent[0])
+        self.assertEqual(sent[2]["year"], "2020")
+
+    def test_existing_folder_with_different_spelling_is_reused(self):
+        with tempfile.TemporaryDirectory() as base:
+            for name in ("Star Wars - Andor", "Dune (2021)", "Show Name 2024"):
+                os.makedirs(os.path.join(base, name))
+            self.assertEqual(prepare.find_existing_folder(
+                base, "Star Wars: Andor", "tv"), "Star Wars - Andor")
+            self.assertEqual(prepare.find_existing_folder(
+                base, "Show Name", "tv"), "Show Name 2024")
+            self.assertEqual(prepare.find_existing_folder(
+                base, "Dune  (2021)", "movie"), "Dune (2021)")
+            # film: l'anno distingue i remake
+            self.assertIsNone(prepare.find_existing_folder(
+                base, "Dune (1984)", "movie"))
+
+    def test_main_reuses_existing_folder(self):
+        torrent = {"hash": "abc", "name": "Show.S02E01.mkv",
+                   "save_path": "/media"}
+        with tempfile.TemporaryDirectory() as serie:
+            os.makedirs(os.path.join(serie, "Show Name 2024"))
+            with mock.patch.multiple(
+                    prepare,
+                    TMDB_TOKEN="dummy-read-token",
+                    SERIE_DIR=serie,
+                    qb_login=mock.DEFAULT,
+                    qb_versions=mock.DEFAULT,
+                    get_torrent_by_hash=mock.DEFAULT,
+                    route_for_path=mock.DEFAULT,
+                    qb_pause=mock.DEFAULT,
+                    cleanup_folders=mock.DEFAULT,
+                    classify_torrent=mock.DEFAULT,
+                    relocate_torrent=mock.DEFAULT) as patched, \
+                    mock.patch("sys.stdout", new_callable=io.StringIO):
+                patched["qb_versions"].return_value = ("v5.2.3", "2.15.0")
+                patched["get_torrent_by_hash"].return_value = torrent
+                patched["route_for_path"].return_value = "auto"
+                patched["classify_torrent"].return_value = (
+                    prepare.Classification("tv", "Show Name", "TMDB"))
+                patched["relocate_torrent"].return_value = True
+                self.assertEqual(prepare.main(["--hash", "abc"]), 0)
+            self.assertEqual(
+                patched["relocate_torrent"].call_args.args[1],
+                os.path.join(serie, "Show Name 2024"))
+
+
+class SharedBlockTests(unittest.TestCase):
+    def test_both_scripts_share_identical_logic(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+        def block(name):
+            with open(os.path.join(root, name), encoding="utf-8") as f:
+                text = f.read()
+            start = text.index("# >>> BLOCCO CONDIVISO")
+            return text[start:text.index("# <<< FINE BLOCCO CONDIVISO")]
+
+        self.assertEqual(block("tmdb_prepare.py"), block("tmdb_organizer.py"))
+
+
+class CleanupLibraryTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -225,68 +325,139 @@ class CleanupEmptyFoldersTests(unittest.TestCase):
             CLEANUP_MIN_AGE=60)
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.torrents = []
 
-    def mkdir(self, base, *parts, age=3600):
+    def mkdir(self, base, *parts):
         path = os.path.join(base, *parts)
         os.makedirs(path, exist_ok=True)
-        # Creare un figlio aggiorna la mtime dei genitori: li invecchio dopo.
-        for depth in range(1, len(parts)):
-            old = time.time() - 3600
-            os.utime(os.path.join(base, *parts[:depth]), (old, old))
-        stamp = time.time() - age
-        os.utime(path, (stamp, stamp))
         return path
 
+    def touch(self, base, *parts):
+        path = os.path.join(base, *parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "w").close()
+        return path
+
+    def age(self, path, seconds=3600):
+        """Invecchia path e tutto il suo contenuto."""
+        stamp = time.time() - seconds
+        for root, dirs, files in os.walk(path):
+            for name in dirs + files:
+                os.utime(os.path.join(root, name), (stamp, stamp),
+                         follow_symlinks=False)
+        os.utime(path, (stamp, stamp))
+
     def run_cleanup(self):
-        with mock.patch("sys.stdout", new_callable=io.StringIO):
-            prepare.cleanup_empty_folders()
+        self.age(self.film)
+        self.age(self.serie)
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            prepare.cleanup_library(self.torrents)
+        return out.getvalue()
 
     def test_removes_old_empty_folder(self):
         path = self.mkdir(self.film, "Movie (2020)")
         self.run_cleanup()
         self.assertFalse(os.path.exists(path))
 
-    def test_keeps_recent_empty_folder(self):
-        path = self.mkdir(self.film, "Movie (2020)", age=10)
-        self.run_cleanup()
+    def test_keeps_recent_folder(self):
+        path = self.mkdir(self.film, "Movie (2020)")  # appena creata
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            prepare.cleanup_library([])
         self.assertTrue(os.path.isdir(path))
 
-    def test_removes_nested_empty_folders_in_one_pass(self):
-        show = self.mkdir(self.serie, "Show (2020)")
-        self.mkdir(self.serie, "Show (2020)", "Season 1")
-        self.run_cleanup()
-        self.assertFalse(os.path.exists(show))
-
-    def test_removes_folder_with_only_os_metadata_files(self):
-        path = self.mkdir(self.film, "Movie (2020)")
-        for name in (".DS_Store", "Thumbs.db", "desktop.ini"):
-            open(os.path.join(path, name), "w").close()
-        stamp = time.time() - 3600
-        os.utime(path, (stamp, stamp))
-        self.run_cleanup()
-        self.assertFalse(os.path.exists(path))
-
-    def test_keeps_folder_with_real_content(self):
-        path = self.mkdir(self.serie, "Show (2020)")
-        season = self.mkdir(self.serie, "Show (2020)", "Season 1")
-        open(os.path.join(season, "ep.mkv"), "w").close()
-        self.run_cleanup()
-        self.assertTrue(os.path.isfile(os.path.join(season, "ep.mkv")))
-        self.assertTrue(os.path.isdir(path))
-
-    def test_keeps_empty_branch_with_recent_child(self):
-        show = self.mkdir(self.serie, "Show (2020)")
-        self.mkdir(self.serie, "Show (2020)", "Season 1", age=10)
-        self.run_cleanup()
+    def test_keeps_folder_whose_subfolder_changed_recently(self):
+        show = self.mkdir(self.serie, "Show")
+        season = self.mkdir(self.serie, "Show", "Season 1")
+        self.age(self.serie)
+        os.utime(season)
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            prepare.cleanup_library([])
         self.assertTrue(os.path.isdir(show))
 
+    def test_removes_folder_without_video_whatever_it_contains(self):
+        # Nova Player e simili lasciano file nascosti con la posizione di visione.
+        film = self.mkdir(self.film, "Movie (2020)")
+        for name in (".movie.mkv.position", "movie.nfo", "movie.srt",
+                     ".DS_Store", "._movie.mkv"):
+            self.touch(film, name)
+        show = self.mkdir(self.serie, "Show")
+        self.touch(show, "Season 1", "ep1.it.srt")
+        self.touch(show, "@eaDir", "thumb.jpg")
+        out = self.run_cleanup()
+        self.assertFalse(os.path.exists(film))
+        self.assertFalse(os.path.exists(show))
+        self.assertIn("PULIZIA", out)
+
+    def test_keeps_folder_with_video_and_its_player_files(self):
+        film = self.mkdir(self.film, "Movie (2020)")
+        video = self.touch(film, "movie.mkv")
+        position = self.touch(film, ".movie.mkv.position")
+        self.run_cleanup()
+        self.assertTrue(os.path.isfile(video))
+        self.assertTrue(os.path.isfile(position))
+
+    def test_video_in_season_folder_keeps_the_series(self):
+        video = self.touch(self.serie, "Show", "Season 1", "ep.mkv")
+        self.run_cleanup()
+        self.assertTrue(os.path.isfile(video))
+
+    def test_subfolders_of_a_kept_title(self):
+        film = self.mkdir(self.film, "Movie (2020)")
+        self.touch(film, "movie.mkv")
+        hidden_only = self.mkdir(film, "Old Release")
+        self.touch(hidden_only, ".movie.mkv.position")
+        empty = self.mkdir(film, "Vuota")
+        subs = self.touch(film, "Subs", "ita.srt")
+        self.run_cleanup()
+        self.assertFalse(os.path.exists(hidden_only))
+        self.assertFalse(os.path.exists(empty))
+        # sottotitoli di un film ancora presente: mai cancellati
+        self.assertTrue(os.path.isfile(subs))
+
+    def test_incomplete_video_counts_as_video(self):
+        part = self.touch(self.film, "Movie (2020)", "movie.mkv.!qB")
+        self.run_cleanup()
+        self.assertTrue(os.path.isfile(part))
+
+    def test_folders_used_by_torrents_are_kept(self):
+        downloading = self.mkdir(self.film, "Downloading (2021)")
+        self.touch(downloading, "Release", "movie.nfo")
+        waiting = self.mkdir(self.film, "Waiting (2022)")
+        self.torrents = [
+            {"save_path": downloading,
+             "content_path": os.path.join(downloading, "Release")},
+            {"save_path": waiting, "content_path": waiting},
+        ]
+        self.run_cleanup()
+        self.assertTrue(os.path.isfile(
+            os.path.join(downloading, "Release", "movie.nfo")))
+        self.assertTrue(os.path.isdir(waiting))
+
+    def test_symlinks_are_never_followed_or_removed(self):
+        target = tempfile.TemporaryDirectory()
+        self.addCleanup(target.cleanup)
+        open(os.path.join(target.name, "keep.txt"), "w").close()
+        film = self.mkdir(self.film, "Linked (2020)")
+        os.symlink(target.name, os.path.join(film, "link"))
+        self.run_cleanup()
+        self.assertTrue(os.path.isdir(film))
+        self.assertTrue(os.path.isfile(os.path.join(target.name, "keep.txt")))
+
     def test_never_removes_base_directories(self):
-        stamp = time.time() - 3600
-        os.utime(self.film, (stamp, stamp))
-        os.utime(self.serie, (stamp, stamp))
         self.run_cleanup()
         self.assertTrue(os.path.isdir(self.film))
         self.assertTrue(os.path.isdir(self.serie))
+
+    def test_cleanup_skipped_when_qbittorrent_list_fails(self):
+        path = self.mkdir(self.film, "Movie (2020)")
+        self.age(self.film)
+        with mock.patch.object(
+                prepare, "qb_get_json",
+                side_effect=urllib.error.URLError("down")), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            prepare.cleanup_folders()
+        self.assertTrue(os.path.isdir(path))
+        self.assertIn("Pulizia saltata", out.getvalue())
 
 
 if __name__ == "__main__":

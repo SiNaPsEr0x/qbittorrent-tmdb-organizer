@@ -29,11 +29,12 @@
 #   Lo script NON sposta i file da solo: chiede a qBittorrent di rinominare la
 #   cartella radice del torrent (renameFolder) e di spostarlo (setLocation),
 #   cosi' tutti i file (anche .nfo, .srt, sottocartelle) restano coerenti con il
-#   torrent. Poi rimuove le cartelle d'origine rimaste vuote.
+#   torrent. Poi rimuove le cartelle d'origine rimaste senza video.
+#   Se TMDB non trova il titolo il torrent non viene toccato (nessun fallback).
 #
 # Richiede solo Python 3.8+ — nessun pacchetto esterno.
 #
-import re, os, urllib.parse, urllib.request, urllib.error, http.cookiejar, json, sys, time
+import re, os, shutil, stat, unicodedata, urllib.parse, urllib.request, urllib.error, http.cookiejar, json, sys, time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -44,82 +45,293 @@ QB_PASS    = os.environ.get("QB_PASS", "")
 TMDB_TOKEN = os.environ.get("TMDB_TOKEN", "IL_TUO_TMDB_READ_ACCESS_TOKEN")
 FILM_DIR   = "/percorso/alla/tua/cartella/FILM"   # es. /mnt/Download/FILM
 SERIE_DIR  = "/percorso/alla/tua/cartella/SERIE"  # es. /mnt/Download/SERIE
+CLEANUP_MIN_AGE = 60  # secondi senza modifiche prima di rimuovere una cartella
 # ─────────────────────────────────────────────────────────────────────────────
 
-VIDEO_EXTS = ('.mkv', '.mp4', '.avi')
-# File di metadati del sistema operativo: non contano come contenuto.
-OS_JUNK_FILES = frozenset({'.ds_store', 'thumbs.db', 'desktop.ini'})
 # Le API accettano i comandi prima che le operazioni siano completate.
 QB_STATE_TIMEOUT = 120
 QB_POLL_INTERVAL = 1
 QB_STABLE_POLLS = 3
 
+# >>> BLOCCO CONDIVISO: identico in tmdb_prepare.py e tmdb_organizer.py.
+# Un test verifica che i due script restino allineati: modificali insieme.
+
+# Estensioni video: una cartella che ne contiene almeno uno non viene rimossa.
+VIDEO_EXTS = ('.mkv', '.mp4', '.avi', '.m4v', '.mov', '.wmv', '.ts',
+              '.m2ts', '.mpg', '.mpeg', '.webm', '.flv', '.vob', '.iso')
+# Suffisso di qBittorrent per i file incompleti ("Aggiungi .!qB").
+INCOMPLETE_SUFFIX = '.!qb'
+# File di metadati del sistema operativo.
+CLEANUP_JUNK_FILES = frozenset({'.ds_store', 'thumbs.db', 'desktop.ini'})
+
+_SERIES_MARKER_RE = re.compile(
+    r"""(?ix)
+    (?<![a-z0-9])(?:
+        s\d{1,2}(?:e\d{1,3}(?:e\d{1,3})*)?
+        | \d{1,2}x\d{1,3}
+        | (?:season|stagione)[._ -]*\d{1,2}
+        | complete[._ -]+series
+        | serie[._ -]+completa
+    )(?![a-z0-9])
+    """
+)
+
+
 def safe_name(name):
     return re.sub(r'[<>:"/\\|?*]', ' -', name).strip()
+
 
 def strip_release_group(name):
     # [Group] o (Group) all'inizio del nome; deve contenere almeno una lettera
     # per non mangiare titoli come "(500).Days.of.Summer"
-    name = re.sub(r'^\s*[\[\(](?=[^\]\)]*[A-Za-z])[^\]\)]{1,40}[\]\)]\s*[-_. ]*', '', name)
+    name = re.sub(
+        r'^\s*[\[\(](?=[^\]\)]*[A-Za-z])[^\]\)]{1,40}[\]\)]\s*[-_. ]*',
+        '', name)
     # blocchi tra parentesi quadre ovunque nel nome (es. [ITA], [x265-Grp])
-    name = re.sub(r'\[[^\]]{1,40}\]', ' ', name)
-    return name
+    return re.sub(r'\[[^\]]{1,40}\]', ' ', name)
 
-def clean_title(filename, is_serie):
-    name = re.sub(r'\.(mkv|avi|mp4)$', '', filename, flags=re.IGNORECASE)
+
+def series_marker_match(name):
+    return _SERIES_MARKER_RE.search(name)
+
+
+def has_series_marker(name):
+    return series_marker_match(name) is not None
+
+
+def clean_title(name, is_serie):
+    name = re.sub(r'\.(mkv|avi|mp4)$', '', name, flags=re.IGNORECASE)
     name = strip_release_group(name)
     if is_serie:
-        m = re.search(r'[Ss]\d+[Ee]\d+', name)
-        if m: name = name[:m.start()]
+        marker = series_marker_match(name)
+        if marker:
+            name = name[:marker.start()]
     else:
-        # Usa l'ULTIMO anno trovato: gestisce titoli che contengono un anno
-        # (es. "Blade.Runner.2049.2017..." -> tronca a "Blade Runner 2049").
-        years = list(re.finditer(r'(?<=[\. \(])(19|20)\d{2}(?=[\. \)\-]|$)', name))
+        # Usa l'ULTIMO anno: "Blade.Runner.2049.2017..." -> "Blade Runner 2049"
+        years = list(re.finditer(
+            r'(?<=[\. \(])(19|20)\d{2}(?=[\. \)\-]|$)', name))
         if years:
             name = name[:years[-1].start()]
-    # tag di qualita': utili anche per le serie senza SxxExx nel nome
-    name = re.sub(r'[\. ](2160p|1080p|720p|BluRay|WEB-DL|WEBRip|HDTV|UHDrip|x26[45]|HEVC|REMUX).*',
-                  '', name, flags=re.IGNORECASE)
-    # residui a fine nome dopo il troncamento (es. "Nuremberg.(" da "Nuremberg.(2025)")
+    # tag di qualita': utili anche per le serie senza indicatore di stagione
+    name = re.sub(
+        r'[\. ](2160p|1080p|720p|BluRay|WEB-DL|WEBRip|HDTV|UHDrip|x26[45]|HEVC|REMUX).*',
+        '', name, flags=re.IGNORECASE)
+    # residui a fine nome dopo il troncamento (es. "Nuremberg.(")
     name = re.sub(r'[\s.\-_\(\[]+$', '', name)
+    if is_serie:
+        # L'anno non fa parte del nome della serie: "Show.2024.S01" -> "Show".
+        # Un titolo fatto solo dall'anno (es. "1883") resta invariato.
+        name = re.sub(r'(?<=\S)[\s.\-_\(\[]+(19|20)\d{2}[\)\]]?$', '', name)
     # suffisso "-GROUP" tipico delle release (es. Titolo.2024-RARBG); solo su
     # nomi scene-style con punti, per non troncare titoli come "Spider-Man"
     if '.' in name:
         name = re.sub(r'-[A-Za-z0-9]{2,20}$', '', name)
     return re.sub(r'\s{2,}', ' ', name.replace('.', ' ')).strip(' -_')
 
+
 def extract_year(name):
     # Ultimo anno nel nome = anno di uscita (il primo puo' far parte del titolo)
     years = re.findall(r'(?:19|20)\d{2}', name)
     return years[-1] if years else None
 
+
+def result_year(result):
+    return (result.get('release_date', '')
+            or result.get('first_air_date', ''))[:4]
+
+
+def pick_tmdb_result(results, year=None):
+    """Primo risultato TMDB, preferendo quello uscito nell'anno indicato.
+
+    Per le serie l'anno non e' un filtro: una stagione recente di una serie
+    iniziata anni prima deve comunque trovare la serie giusta.
+    """
+    results = [r for r in results if r.get('title') or r.get('name')]
+    if year:
+        same_year = [r for r in results if result_year(r) == year]
+        if same_year:
+            return same_year[0]
+    return results[0] if results else None
+
+
+def _tmdb_get(path, params):
+    url = "https://api.themoviedb.org/3" + path
+    url += '?' + urllib.parse.urlencode(params)
+    req = urllib.request.Request(
+        url, headers={'Authorization': f'Bearer {TMDB_TOKEN}'})
+    with urllib.request.urlopen(req, timeout=8) as response:
+        return json.load(response)
+
+
+def search_tmdb(title, year=None, media='movie', retries=2):
+    """Ritorna (titolo, anno) del risultato TMDB, oppure (None, None)."""
+    params = {'query': title, 'language': 'it-IT'}
+    if year and media == 'movie':
+        params['year'] = year
+    for attempt in range(retries):
+        try:
+            results = _tmdb_get(f"/search/{media}", params).get('results', [])
+            result = pick_tmdb_result(results, year)
+            if not result:
+                return None, None
+            return result.get('title') or result.get('name'), result_year(result)
+        except Exception as error:
+            if attempt < retries - 1:
+                time.sleep(2)
+                continue
+            print(f"ATTENZIONE Ricerca TMDB fallita ({error})")
+    return None, None
+
+def same_path(path, base):
+    return os.path.normpath(path) == os.path.normpath(base)
+
+
 def is_within(path, base):
     path, base = os.path.normpath(path), os.path.normpath(base)
     return path == base or path.startswith(base + os.sep)
 
-def search_tmdb(title, year=None, media='movie', retries=2):
-    base = f"https://api.themoviedb.org/3/search/{media}"
-    params = {'query': title, 'language': 'it-IT'}
-    if year: params['year' if media == 'movie' else 'first_air_date_year'] = year
-    url = base + '?' + urllib.parse.urlencode(params)
-    req = urllib.request.Request(url, headers={'Authorization': f'Bearer {TMDB_TOKEN}'})
-    for attempt in range(retries):
-        try:
-            with urllib.request.urlopen(req, timeout=8) as r:
-                data = json.load(r)
-            results = data.get('results', [])
-            if results:
-                res = results[0]
-                name = res.get('title') or res.get('name')
-                year_out = (res.get('release_date','') or res.get('first_air_date',''))[:4]
-                return name, year_out
-            return None, None
-        except Exception as e:
-            if attempt < retries - 1:
-                time.sleep(2)
-                continue
-            print(f"⚠️  Ricerca TMDB fallita ({e}) — uso il nome file come fallback")
-    return None, None
+
+def folder_key(name, media):
+    """Chiave per riconoscere la stessa cartella scritta in modo diverso."""
+    text = unicodedata.normalize('NFKD', name)
+    text = ''.join(c for c in text if not unicodedata.combining(c)).lower()
+    text = text.replace('&', ' and ')
+    if media == 'tv':
+        text = re.sub(r'(?<=\S)[\s.\-_\(\[]+(19|20)\d{2}[\)\]]?\s*$', '', text)
+    return ' '.join(re.findall(r'[a-z0-9]+', text))
+
+
+def find_existing_folder(base_dir, folder_name, media):
+    """Cartella gia' presente in base_dir equivalente a folder_name, o None."""
+    if os.path.isdir(os.path.join(base_dir, folder_name)):
+        return folder_name
+    key = folder_key(folder_name, media)
+    try:
+        entries = sorted(os.listdir(base_dir))
+    except OSError:
+        return None
+    for entry in entries:
+        if (os.path.isdir(os.path.join(base_dir, entry))
+                and folder_key(entry, media) == key):
+            return entry
+    return None
+
+
+def is_video_file(name):
+    # "._film.mkv" (macOS) o ".film.mkv" (player) sono file nascosti, non video
+    if name.startswith('.'):
+        return False
+    name = name.lower()
+    if name.endswith(INCOMPLETE_SUFFIX):
+        name = name[:-len(INCOMPLETE_SUFFIX)]
+    return name.endswith(VIDEO_EXTS)
+
+
+def _is_disposable_file(rel_path):
+    """File nascosti (".nome", es. posizione di visione dei player), file di
+    metadati del sistema e contenuto di cartelle nascoste ("@eaDir")."""
+    parts = rel_path.split(os.sep)
+    return (parts[-1].lower() in CLEANUP_JUNK_FILES
+            or any(p.startswith(('.', '@')) for p in parts))
+
+
+def scan_folder(path):
+    """Ritorna (contiene_video, solo_file_eliminabili, mtime_piu_recente).
+
+    Symlink ed errori di lettura contano come video: nel dubbio non si
+    cancella nulla.
+    """
+    errors = []
+    has_video, disposable_only = False, True
+    try:
+        newest = os.lstat(path).st_mtime
+        for root, dirs, files in os.walk(path, onerror=errors.append):
+            for name in dirs + files:
+                full = os.path.join(root, name)
+                info = os.lstat(full)
+                newest = max(newest, info.st_mtime)
+                if stat.S_ISLNK(info.st_mode):
+                    has_video = True
+                elif stat.S_ISDIR(info.st_mode):
+                    continue
+                elif is_video_file(name):
+                    has_video = True
+                elif not _is_disposable_file(os.path.relpath(full, path)):
+                    disposable_only = False
+    except OSError:
+        return True, False, time.time()
+    return has_video or bool(errors), disposable_only, newest
+
+
+def torrent_guards(torrents):
+    """Percorsi usati da qBittorrent: (contenuti, cartelle di salvataggio)."""
+    contents, saves = [], []
+    for torrent in torrents:
+        for key, bucket in (('content_path', contents), ('save_path', saves),
+                            ('download_path', saves)):
+            value = (torrent.get(key) or '').rstrip('/')
+            if value:
+                bucket.append(value)
+    return contents, saves
+
+
+def remove_folder(path, base):
+    try:
+        shutil.rmtree(path)
+    except OSError as error:
+        print(f"ERRORE PULIZIA Impossibile rimuovere "
+              f"{os.path.relpath(path, base)}: {error}")
+        return False
+    print(f"PULIZIA Cartella senza video rimossa: "
+          f"{os.path.relpath(path, base)}")
+    return True
+
+
+def prune_folder(path, base, guards, cutoff, top_level):
+    """Rimuove path se non serve piu'; altrimenti prova con le sottocartelle.
+
+    - Cartella di primo livello (un film o una serie): rimossa se non
+      contiene nessun video, qualunque altro file ci sia (.nfo, .srt, file
+      nascosti dei player).
+    - Sottocartella di una cartella che resta: rimossa solo se contiene
+      unicamente file nascosti o di sistema, cosi' non si perdono sottotitoli
+      o extra di un film ancora presente.
+    Non tocca mai le cartelle usate da un torrent presente in qBittorrent ne'
+    quelle modificate da meno di cutoff.
+    """
+    contents, saves = guards
+    if os.path.islink(path) or not os.path.isdir(path):
+        return
+    if any(is_within(path, content) for content in contents):
+        return  # file del torrent: li gestisce qBittorrent
+    in_use = any(is_within(used, path) for used in contents + saves)
+    if not in_use:
+        has_video, disposable_only, newest = scan_folder(path)
+        if (not has_video and newest < cutoff
+                and (top_level or disposable_only)):
+            remove_folder(path, base)
+            return
+    try:
+        children = sorted(os.listdir(path))
+    except OSError:
+        return
+    for name in children:
+        prune_folder(os.path.join(path, name), base, guards, cutoff, False)
+
+
+def cleanup_library(torrents, min_age=None):
+    """Pulisce FILM_DIR e SERIE_DIR dalle cartelle rimaste senza video."""
+    min_age = CLEANUP_MIN_AGE if min_age is None else min_age
+    guards = torrent_guards(torrents)
+    cutoff = time.time() - min_age
+    for base in (FILM_DIR, SERIE_DIR):
+        if not os.path.isdir(base):
+            continue
+        for name in sorted(os.listdir(base)):
+            prune_folder(os.path.join(base, name), base, guards, cutoff, True)
+
+# <<< FINE BLOCCO CONDIVISO
+
 
 # ── API qBittorrent (urllib con cookie di sessione) ──────────────────────────
 _opener = urllib.request.build_opener(
@@ -188,10 +400,6 @@ def wait_until(check, timeout=None, interval=None):
         time.sleep(interval)
 
 
-def same_path(a, b):
-    return os.path.normpath(a) == os.path.normpath(b)
-
-
 def common_root(names):
     """Cartella radice comune a tutti i file del torrent, None se assente."""
     if names and all('/' in n for n in names):
@@ -236,41 +444,23 @@ def find_conflicts(names, save_path, plan):
     return [t for t in targets if os.path.exists(t)]
 
 
-def prune_empty_tree(path, protected, descend=True):
-    """Rimuove path se contiene solo cartelle vuote e file di metadati.
-
-    Non rimuove mai le cartelle protette, i symlink o file reali. Con
-    descend=False le sottocartelle contano come contenuto.
-    """
-    if (os.path.islink(path) or not os.path.isdir(path)
-            or any(same_path(path, p) for p in protected)):
-        return False
-    removable = True
-    for name in os.listdir(path):
-        full = os.path.join(path, name)
-        if os.path.isdir(full) and not os.path.islink(full):
-            if not (descend and prune_empty_tree(full, protected)):
-                removable = False
-        elif not (os.path.isfile(full) and not os.path.islink(full)
-                  and name.lower() in OS_JUNK_FILES):
-            removable = False
-    if not removable:
-        return False
-    for name in os.listdir(path):
-        os.remove(os.path.join(path, name))
-    os.rmdir(path)
-    return True
-
-
 def cleanup_origin(save_path, plan):
-    """Rimuove le cartelle d'origine svuotate dallo spostamento."""
+    """Rimuove le cartelle d'origine rimaste senza video dopo lo spostamento."""
     if not (is_within(save_path, FILM_DIR) or is_within(save_path, SERIE_DIR)):
         return
-    protected = [FILM_DIR, SERIE_DIR, plan.dst_dir, plan.location]
-    for sub in (plan.root, plan.rename_to):
-        if sub:
-            prune_empty_tree(os.path.join(save_path, sub), protected)
-    prune_empty_tree(save_path, protected, descend=False)
+    try:
+        contents, saves = torrent_guards(qb_get_json("/api/v2/torrents/info"))
+    except QB_ERRORS as e:
+        print(f"⚠️  Pulizia d'origine saltata, elenco torrent non disponibile: {e}")
+        return
+    guards = (contents, saves + [plan.dst_dir, plan.location])
+    candidates = [os.path.join(save_path, sub)
+                  for sub in (plan.root, plan.rename_to) if sub]
+    for path in candidates + [save_path]:
+        base = FILM_DIR if is_within(path, FILM_DIR) else SERIE_DIR
+        if not same_path(path, base):
+            # Nessuna attesa: il torrent ha appena lasciato queste cartelle.
+            prune_folder(path, base, guards, float('inf'), True)
 
 
 def apply_plan(hash_, save_path, plan):
@@ -317,29 +507,27 @@ def process_torrent(t, dry_run):
     except QB_ERRORS as e:
         print(f"❌ Elenco file non leggibile ({t.get('name', hash_)}): {e}")
         return False
-    videos = [n for n in names if n.lower().endswith(VIDEO_EXTS)]
-    if not videos:
+    if not any(is_video_file(n) for n in names):
         return False
 
-    first = os.path.basename(videos[0])
-    title_clean = clean_title(first, is_serie)
-    year = extract_year(first) if not is_serie else None
+    # Stesso nome e stessa pulizia di tmdb_prepare.py: stessa cartella.
+    torrent_name = t.get('name') or os.path.basename(content)
+    title_clean = clean_title(torrent_name, is_serie)
+    year = extract_year(torrent_name)
     media = 'tv' if is_serie else 'movie'
 
     tmdb_title, tmdb_year = search_tmdb(title_clean, year, media)
+    if not tmdb_title:
+        # Nessun fallback: meglio non toccarlo che creare una cartella doppia.
+        print(f"⏸️  Titolo non trovato su TMDB, lasciato com'è: {torrent_name}")
+        return False
 
-    if tmdb_title:
-        folder_name = safe_name(tmdb_title)
-        if not is_serie and tmdb_year:
-            folder_name = f"{folder_name} ({tmdb_year})"
-        source = "TMDB"
-    else:
-        folder_name = safe_name(title_clean)
-        if not is_serie and year:
-            folder_name = f"{folder_name} ({year})"
-        source = "FALLBACK"
-
+    folder_name = safe_name(tmdb_title)
+    if not is_serie and tmdb_year:
+        folder_name = f"{folder_name} ({tmdb_year})"
     base_dir = FILM_DIR if is_film else SERIE_DIR
+    folder_name = find_existing_folder(base_dir, folder_name, media) or folder_name
+    source = "TMDB"
     plan = plan_relocation(names, save_path, base_dir, folder_name)
 
     if plan.already_ok:
@@ -411,6 +599,11 @@ def main(argv=None):
 
     moved = sum(1 for t in torrents if process_torrent(t, dry_run))
     print(f"✅ {moved} torrent {'da spostare' if dry_run else 'spostati'}")
+    if not dry_run:
+        try:
+            cleanup_library(qb_get_json("/api/v2/torrents/info"))
+        except QB_ERRORS as e:
+            print(f"⚠️  Pulizia saltata, elenco torrent non disponibile: {e}")
     return 0
 
 

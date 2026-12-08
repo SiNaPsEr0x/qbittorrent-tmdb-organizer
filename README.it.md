@@ -23,14 +23,14 @@ Viene eseguito quando aggiungi un torrent. Con l’avvio automatico disabilitato
 - Nessuno spostamento file dopo il download
 - Nessun recheck aggiuntivo — solo quello nativo di qBittorrent al completamento
 - Più veloce ed efficiente, soprattutto per file grandi (4K, UHD)
-- Pulizia automatica delle cartelle vuote ad ogni nuovo torrent aggiunto
+- Pulizia automatica delle cartelle rimaste senza video ad ogni nuovo torrent aggiunto
 - Classificazione automatica film/serie dalla cartella di ingresso
 
 ### `tmdb_organizer.py` — Migrazione/uso manuale
 
 Viene eseguito **dopo** il download. Sposta i torrent già scaricati nelle cartelle corrette basandosi su TMDB.
 
-Chiede a qBittorrent stesso di rinominare la cartella radice del torrent e di spostarlo, così **tutti i file** (sottotitoli, `.nfo`, sottocartelle `Season N/`) restano coerenti con il torrent. I torrent la cui destinazione contiene già gli stessi file vengono saltati, e le cartelle d'origine rimaste vuote (ignorando i file di metadati come `.DS_Store`) vengono rimosse. `FILM_DIR`/`SERIE_DIR` non vengono mai rimosse.
+Chiede a qBittorrent stesso di rinominare la cartella radice del torrent e di spostarlo, così **tutti i file** (sottotitoli, `.nfo`, sottocartelle `Season N/`) restano coerenti con il torrent. I torrent la cui destinazione contiene già gli stessi file vengono saltati, e le cartelle d'origine rimaste senza video vengono rimosse. `FILM_DIR`/`SERIE_DIR` non vengono mai rimosse. Con `--ok`, alla fine esegue anche la stessa pulizia della libreria di `tmdb_prepare.py`.
 
 **Quando usarlo:**
 - Per organizzare torrent **già scaricati** in passato con percorsi errati
@@ -48,7 +48,7 @@ Chiede a qBittorrent stesso di rinominare la cartella radice del torrent e di sp
          ↓
 2. qBittorrent scatta "Run on torrent added" → lancia tmdb_prepare.py
          ↓
-3. Conferma l’arresto del torrent, poi pulisce le vecchie cartelle vuote
+3. Conferma l’arresto del torrent, poi rimuove le cartelle rimaste senza video
          ↓
 4. Lo script riconosce gli indicatori di episodio/stagione o usa la ricerca combinata TMDB
          ↓
@@ -83,13 +83,18 @@ Kodi leggerà automaticamente questa struttura e scaricherà locandine, trame e 
 
 ---
 
-## 🗑️ Pulizia automatica cartelle vuote
+## 🗑️ Pulizia automatica delle cartelle senza video
 
-qBittorrent non ha un evento nativo "on torrent deleted", quindi quando cancelli un torrent con i suoi file, la cartella creata da TMDB rimane vuota sul disco.
+qBittorrent non ha un evento nativo "on torrent deleted", quindi quando cancelli un torrent con i suoi file la sua cartella resta sul disco, spesso con dei residui: `.nfo`, sottotitoli, file nascosti scritti dai player (per esempio la posizione di visione salvata da Nova Player), file `._*` di macOS o `@eaDir` di Synology.
 
-`tmdb_prepare.py` risolve questo problema in modo intelligente: **ogni volta che aggiungi un nuovo torrent**, prima di fare qualsiasi altra cosa, scansiona ricorsivamente le cartelle `FILM/` e `SERIE/` e rimuove automaticamente tutte le cartelle vuote lasciate da cancellazioni precedenti, comprese quelle annidate come una `Season 1/` vuota e la cartella madre. Le cartelle che contengono solo file di metadati del sistema (`.DS_Store`, `Thumbs.db`, `desktop.ini`) sono considerate vuote.
+**Ogni volta che aggiungi un nuovo torrent**, `tmdb_prepare.py` scansiona `FILM/` e `SERIE/` con queste regole:
 
-La pulizia avviene per qualsiasi torrent aggiunto (anche fuori da `FILM/`/`SERIE/`). Per sicurezza vengono rimosse solo le cartelle non modificate da almeno 60 secondi (`CLEANUP_MIN_AGE`, configurabile): quelle appena create da altri download in avvio non vengono toccate.
+- **Cartella di un film o di una serie** (direttamente dentro `FILM/` o `SERIE/`): rimossa con tutto il contenuto se **non contiene nessun file video**, a qualsiasi profondità. I file nascosti (`.nome`) non contano mai come video.
+- **Sottocartella di un film o di una serie che resta**: rimossa solo se contiene esclusivamente file nascosti o di sistema, così sottotitoli ed extra di un film ancora presente non vengono mai cancellati.
+- Le cartelle usate da un torrent ancora presente in qBittorrent, compresi i download in corso (i file `.!qB` contano come video), non vengono mai toccate.
+- Non vengono mai rimosse le cartelle modificate negli ultimi 60 secondi (`CLEANUP_MIN_AGE`, configurabile), i symlink e le cartelle `FILM/`/`SERIE/` stesse. Se qBittorrent non restituisce l'elenco dei torrent, la pulizia viene saltata.
+
+Estensioni video: `.mkv .mp4 .avi .m4v .mov .wmv .ts .m2ts .mpg .mpeg .webm .flv .vob .iso`. Ogni rimozione viene scritta nel log, insieme a eventuali errori come un permesso mancante.
 
 Nessun servizio extra, nessun cron job, nessuna configurazione aggiuntiva. Il semplice atto di aggiungere un nuovo torrent mantiene la libreria pulita. 🧹
 
@@ -202,11 +207,22 @@ essere classificato, resta nella cartella originale e rimane in pausa.
 
 ---
 
-## 🔄 Fallback
+## 🚫 Nessun fallback, nessuna cartella doppia
 
-Per un percorso scelto manualmente, o per una serie riconosciuta da un indicatore
-come `S01E02`, se TMDB non trova il titolo viene usato il **nome pulito del
-file**. Un contenuto non riconosciuto nella cartella di ingresso resta in pausa.
+Se TMDB non trova il titolo, nulla viene rinominato o spostato:
+`tmdb_prepare.py` lascia il torrent in pausa dov'è e `tmdb_organizer.py` non lo
+tocca. Nessuna cartella prende mai il nome grezzo del file.
+
+Per avere una sola cartella per titolo:
+
+- i due script usano la stessa pulizia del titolo (un test verifica che restino
+  identici);
+- per le serie l'anno viene tolto dal titolo e serve solo a preferire il
+  risultato TMDB con lo stesso anno di prima messa in onda, così anche le
+  stagioni successive trovano la serie giusta;
+- prima di creare una cartella viene riusata quella già esistente con lo stesso
+  nome a parte maiuscole, accenti, punteggiatura e (per le serie) l'anno, per
+  esempio `Star Wars - Andor` per `Star Wars: Andor`.
 
 ---
 
