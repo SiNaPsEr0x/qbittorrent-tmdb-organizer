@@ -23,14 +23,14 @@ Runs when a torrent is added. With automatic starting disabled, it sets the corr
 - No file move after download
 - No extra recheck — only qBittorrent's native one on completion
 - Faster and more efficient, especially for large files (4K, UHD)
-- Automatic cleanup of empty folders on every new torrent added
+- Automatic cleanup of folders left without videos on every new torrent added
 - Automatic movie/series classification from the inbox
 
 ### `tmdb_organizer.py` — Migration / manual use
 
 Runs **after** the download. Moves already-downloaded torrents into the correct folders based on TMDB.
 
-It asks qBittorrent itself to rename the torrent's root folder and move it, so **every file** (subtitles, `.nfo`, `Season N/` subfolders) stays consistent with the torrent. Torrents whose destination already contains the same files are skipped, and origin folders left empty (OS metadata files such as `.DS_Store` ignored) are removed. The library folders `FILM_DIR`/`SERIE_DIR` are never removed.
+It asks qBittorrent itself to rename the torrent's root folder and move it, so **every file** (subtitles, `.nfo`, `Season N/` subfolders) stays consistent with the torrent. Torrents whose destination already contains the same files are skipped, and origin folders left without any video are removed. The library folders `FILM_DIR`/`SERIE_DIR` are never removed. With `--ok` it also runs the same library cleanup as `tmdb_prepare.py` at the end.
 
 **When to use it:**
 - To organize torrents **already downloaded** in the past with wrong paths
@@ -48,7 +48,7 @@ It asks qBittorrent itself to rename the torrent's root folder and move it, so *
          ↓
 2. qBittorrent fires "Run on torrent added" → launches tmdb_prepare.py
          ↓
-3. Confirm the torrent is stopped, then clean up old empty folders
+3. Confirm the torrent is stopped, then remove folders left without videos
          ↓
 4. Script detects episode/season markers or uses TMDB multi-search
          ↓
@@ -83,13 +83,18 @@ Kodi will automatically read this structure and download posters, plots and meta
 
 ---
 
-## 🗑️ Automatic empty-folder cleanup
+## 🗑️ Automatic cleanup of folders without videos
 
-qBittorrent has no native "on torrent deleted" event, so when you delete a torrent with its files, the folder created by TMDB remains empty on disk.
+qBittorrent has no native "on torrent deleted" event, so when you delete a torrent with its files, its folder stays on disk, often with leftovers: `.nfo`, subtitles, hidden files written by media players (for example the resume position saved by Nova Player), `._*` files from macOS or `@eaDir` from Synology.
 
-`tmdb_prepare.py` solves this intelligently: **every time you add a new torrent**, before doing anything else, it scans the `MOVIES/` and `SERIES/` folders recursively and automatically removes all empty folders left by previous deletions, including nested ones such as an empty `Season 1/` and its parent. Folders containing only OS metadata files (`.DS_Store`, `Thumbs.db`, `desktop.ini`) count as empty.
+**Every time you add a new torrent**, `tmdb_prepare.py` scans `MOVIES/` and `SERIES/` and applies these rules:
 
-Cleanup runs for every added torrent (even outside `MOVIES/`/`SERIES/`). As a safety guard, only folders that have not been modified for at least 60 seconds are removed (`CLEANUP_MIN_AGE`, configurable): folders just created by other starting downloads are left alone.
+- **Movie or series folder** (directly inside `MOVIES/` or `SERIES/`): removed together with everything in it when it contains **no video file**, at any depth. Hidden files (`.name`) never count as videos.
+- **Subfolder of a movie or series that is kept**: removed only if it holds nothing but hidden or OS metadata files, so subtitles and extras of a movie you still have are never deleted.
+- Folders used by a torrent still listed in qBittorrent, including downloads in progress (`.!qB` files count as videos), are never touched.
+- Folders changed in the last 60 seconds (`CLEANUP_MIN_AGE`, configurable), symlinks and the `MOVIES/`/`SERIES/` folders themselves are never removed. If qBittorrent cannot list its torrents, cleanup is skipped.
+
+Video extensions: `.mkv .mp4 .avi .m4v .mov .wmv .ts .m2ts .mpg .mpeg .webm .flv .vob .iso`. Each removal is printed in the log, together with any error such as a missing permission.
 
 No extra service, no cron job, no additional configuration. The simple act of adding a new torrent keeps the library clean. 🧹
 
@@ -201,11 +206,21 @@ paused.
 
 ---
 
-## 🔄 Fallback
+## 🚫 No fallback, no duplicate folders
 
-For a manually selected destination, or a series identified by a marker such as
-`S01E02`, a missing TMDB result falls back to the **cleaned filename**. An
-unrecognized inbox item remains paused.
+When TMDB finds no match, nothing is renamed or moved: `tmdb_prepare.py` leaves
+the torrent paused where it is, and `tmdb_organizer.py` leaves it untouched. No
+folder is ever named after the raw filename.
+
+To keep one folder per title:
+
+- both scripts use the same title cleanup (a test checks they stay identical);
+- for series, the year is removed from the title and is only used to prefer the
+  TMDB result with the same first air year, so later seasons still find the
+  right show;
+- before creating a folder, an existing one with the same name apart from
+  case, accents, punctuation and (for series) the year is reused, e.g.
+  `Star Wars - Andor` for `Star Wars: Andor`.
 
 ---
 

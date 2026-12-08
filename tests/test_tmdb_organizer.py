@@ -20,20 +20,20 @@ class FakeQbittorrent:
         self.torrents = {}
         self.posts = []
 
-    def add(self, hash_, save_path, files):
+    def add(self, hash_, save_path, files, torrent_name=None):
         for name in files:
             full = os.path.join(save_path, *name.split("/"))
             os.makedirs(os.path.dirname(full), exist_ok=True)
             open(full, "w").close()
         self.torrents[hash_] = {
-            "hash": hash_, "name": hash_, "save_path": save_path,
+            "hash": hash_, "name": torrent_name or hash_, "save_path": save_path,
             "files": list(files), "state": "stalledUP"}
 
     def info(self, hash_):
         t = self.torrents[hash_]
         root = organizer.common_root(t["files"])
         content = os.path.join(t["save_path"], root or t["files"][0])
-        return {"hash": hash_, "name": hash_, "save_path": t["save_path"],
+        return {"hash": hash_, "name": t["name"], "save_path": t["save_path"],
                 "content_path": content, "state": t["state"]}
 
     def get_json(self, path):
@@ -208,6 +208,45 @@ class OrganizerTests(unittest.TestCase):
         self.assertEqual(self.qb.posts, [])
 
 
+    def test_origin_without_video_is_removed_with_leftovers(self):
+        old = os.path.join(self.film, "Vecchio Nome")
+        self.qb.add("h12", old, ["Titolo.2020.mkv"])
+        for name in ("info.nfo", ".Titolo.2020.mkv.position", "._Titolo.2020.mkv"):
+            open(os.path.join(old, name), "w").close()
+        self.run_all()
+        self.assertFalse(os.path.exists(old))
+
+    def test_not_found_on_tmdb_is_left_alone(self):
+        self.tmdb = (None, None)
+        self.qb.add("h13", self.film, ["Sconosciuto.2020.mkv"])
+        moved, out = self.run_all()
+        self.assertEqual(moved, 0)
+        self.assertEqual(self.qb.posts, [])
+        self.assertIn("non trovato su TMDB", out)
+        self.assertTrue(self.exists(self.film, "Sconosciuto.2020.mkv"))
+
+    def test_existing_folder_with_different_spelling_is_reused(self):
+        self.tmdb = ("Star Wars: Andor", "2022")
+        os.makedirs(os.path.join(self.serie, "Star Wars - Andor 2022"))
+        self.qb.add("h14", self.serie, ["Andor.S02/ep.mkv"])
+        self.run_all()
+        self.assertTrue(self.exists(self.serie, "Star Wars - Andor 2022", "ep.mkv"))
+        self.assertEqual(sorted(os.listdir(self.serie)),
+                         ["Star Wars - Andor 2022"])
+
+    def test_title_comes_from_torrent_name_like_prepare(self):
+        queries = []
+
+        def search(title, year, media):
+            queries.append((title, year, media))
+            return ("Show", "2019")
+
+        self.qb.add("h15", self.serie, ["Show.Name.2x05.720p.mkv"],
+                    torrent_name="Show.Name.2024.S02.720p")
+        with mock.patch.object(organizer, "search_tmdb", side_effect=search):
+            self.run_all()
+        self.assertEqual(queries, [("Show Name", "2024", "tv")])
+
 class HelperTests(unittest.TestCase):
     def test_common_root(self):
         self.assertEqual(organizer.common_root(["A/x.mkv", "A/B/y.mkv"]), "A")
@@ -215,25 +254,6 @@ class HelperTests(unittest.TestCase):
         self.assertIsNone(organizer.common_root(["A/x.mkv", "B/y.mkv"]))
         self.assertIsNone(organizer.common_root(["A/x.mkv", "y.mkv"]))
         self.assertIsNone(organizer.common_root([]))
-
-    def test_prune_empty_tree_respects_protected_and_content(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            keep = os.path.join(tmp, "keep", "sub")
-            os.makedirs(keep)
-            open(os.path.join(keep, "f.mkv"), "w").close()
-            empty = os.path.join(tmp, "empty", "a", "b")
-            os.makedirs(empty)
-            open(os.path.join(tmp, "empty", "Thumbs.db"), "w").close()
-            protected = os.path.join(tmp, "prot")
-            os.makedirs(protected)
-            self.assertFalse(organizer.prune_empty_tree(
-                os.path.join(tmp, "keep"), []))
-            self.assertTrue(organizer.prune_empty_tree(
-                os.path.join(tmp, "empty"), []))
-            self.assertFalse(organizer.prune_empty_tree(protected, [protected]))
-            self.assertTrue(os.path.isdir(protected))
-            self.assertTrue(os.path.exists(os.path.join(keep, "f.mkv")))
-            self.assertFalse(os.path.exists(os.path.join(tmp, "empty")))
 
 
 if __name__ == "__main__":
