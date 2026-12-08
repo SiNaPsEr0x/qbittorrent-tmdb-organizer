@@ -28,7 +28,9 @@ Runs when a torrent is added. With automatic starting disabled, it sets the corr
 
 ### `tmdb_organizer.py` — Migration / manual use
 
-Runs **after** the download. Moves already-downloaded files into the correct folders based on TMDB.
+Runs **after** the download. Moves already-downloaded torrents into the correct folders based on TMDB.
+
+It asks qBittorrent itself to rename the torrent's root folder and move it, so **every file** (subtitles, `.nfo`, `Season N/` subfolders) stays consistent with the torrent. Torrents whose destination already contains the same files are skipped, and origin folders left empty (OS metadata files such as `.DS_Store` ignored) are removed. The library folders `FILM_DIR`/`SERIE_DIR` are never removed.
 
 **When to use it:**
 - To organize torrents **already downloaded** in the past with wrong paths

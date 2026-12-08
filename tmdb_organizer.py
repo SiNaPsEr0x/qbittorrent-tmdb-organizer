@@ -23,10 +23,19 @@
 # STRUTTURA RISULTANTE:
 #   <FILM_DIR>/Titolo Film (Anno)/file.mkv
 #   <SERIE_DIR>/Nome Serie/episodio.mkv
+#   <SERIE_DIR>/Nome Serie/Season 1/episodio.mkv   (le sottocartelle si mantengono)
+#
+# COME LAVORA:
+#   Lo script NON sposta i file da solo: chiede a qBittorrent di rinominare la
+#   cartella radice del torrent (renameFolder) e di spostarlo (setLocation),
+#   cosi' tutti i file (anche .nfo, .srt, sottocartelle) restano coerenti con il
+#   torrent. Poi rimuove le cartelle d'origine rimaste vuote.
 #
 # Richiede solo Python 3.8+ — nessun pacchetto esterno.
 #
-import re, os, shutil, urllib.parse, urllib.request, urllib.error, http.cookiejar, json, sys, time
+import re, os, urllib.parse, urllib.request, urllib.error, http.cookiejar, json, sys, time
+from dataclasses import dataclass
+from typing import Optional
 
 # ── CONFIGURAZIONE ────────────────────────────────────────────────────────────
 QB_URL     = "http://localhost:8080".rstrip("/") # URL Web UI qBittorrent
@@ -38,25 +47,12 @@ SERIE_DIR  = "/percorso/alla/tua/cartella/SERIE"  # es. /mnt/Download/SERIE
 # ─────────────────────────────────────────────────────────────────────────────
 
 VIDEO_EXTS = ('.mkv', '.mp4', '.avi')
-
-DRY_RUN   = "--ok" not in sys.argv
-HASH_FILTER = None
-if "--hash" in sys.argv:
-    idx = sys.argv.index("--hash")
-    if idx + 1 < len(sys.argv):
-        HASH_FILTER = sys.argv[idx + 1].lower()
-
-if TMDB_TOKEN == "IL_TUO_TMDB_READ_ACCESS_TOKEN":
-    print("❌ TMDB_TOKEN non configurato.")
-    print("   Ottieni il token su: https://www.themoviedb.org/settings/api")
-    print("   Poi impostalo nel file o con: export TMDB_TOKEN=\"eyJ...\"")
-    sys.exit(1)
-
-if re.fullmatch(r'[0-9a-fA-F]{32}', TMDB_TOKEN):
-    print("❌ TMDB_TOKEN e' una 'API Key' (v3): TMDB risponderebbe 401 a ogni ricerca.")
-    print("   Serve l'API Read Access Token (quello LUNGO che inizia con 'eyJ').")
-    print("   Lo trovi su: https://www.themoviedb.org/settings/api → 'API Read Access Token'")
-    sys.exit(1)
+# File di metadati del sistema operativo: non contano come contenuto.
+OS_JUNK_FILES = frozenset({'.ds_store', 'thumbs.db', 'desktop.ini'})
+# Le API accettano i comandi prima che le operazioni siano completate.
+QB_STATE_TIMEOUT = 120
+QB_POLL_INTERVAL = 1
+QB_STABLE_POLLS = 3
 
 def safe_name(name):
     return re.sub(r'[<>:"/\\|?*]', ' -', name).strip()
@@ -125,15 +121,6 @@ def search_tmdb(title, year=None, media='movie', retries=2):
             print(f"⚠️  Ricerca TMDB fallita ({e}) — uso il nome file come fallback")
     return None, None
 
-def get_files(content):
-    if os.path.isfile(content) and content.lower().endswith(VIDEO_EXTS):
-        return [content], os.path.dirname(content)
-    if os.path.isdir(content):
-        files = [os.path.join(content, f) for f in os.listdir(content)
-                 if f.lower().endswith(VIDEO_EXTS)]
-        return sorted(files), content
-    return [], None
-
 # ── API qBittorrent (urllib con cookie di sessione) ──────────────────────────
 _opener = urllib.request.build_opener(
     urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
@@ -174,40 +161,170 @@ def qb_login():
         print("❌ Login Web UI fallito: controlla QB_USER/QB_PASS o le impostazioni della Web UI")
         sys.exit(1)
 
-qb_login()
-torrents_path = "/api/v2/torrents/info"
-if HASH_FILTER:
-    torrents_path += '?' + urllib.parse.urlencode({'hashes': HASH_FILTER})
-torrents = qb_get_json(torrents_path)
 
-if HASH_FILTER:
-    torrents = [t for t in torrents if t.get('hash','').lower() == HASH_FILTER]
-    if not torrents:
-        print(f"❌ Nessun torrent trovato con hash {HASH_FILTER}")
-        sys.exit(1)
+QB_ERRORS = (urllib.error.URLError, OSError, RuntimeError, ValueError)
 
-mode  = '[DRY RUN - aggiungi --ok per eseguire]' if DRY_RUN else '[ESECUZIONE REALE]'
-scope = f'solo hash {HASH_FILTER}' if HASH_FILTER else 'tutti i torrent'
-print(f"{mode} — {scope}\n")
 
-moved = 0
-for t in torrents:
-    content   = t.get('content_path', '').rstrip('/')
-    hash_     = t['hash']
+def qb_torrent_files(hash_):
+    return qb_get_json("/api/v2/torrents/files?" +
+                       urllib.parse.urlencode({'hash': hash_}))
+
+
+def qb_torrent_info(hash_):
+    info = qb_get_json("/api/v2/torrents/info?" +
+                       urllib.parse.urlencode({'hashes': hash_}))
+    return info[0] if info else None
+
+
+def wait_until(check, timeout=None, interval=None):
+    timeout = QB_STATE_TIMEOUT if timeout is None else timeout
+    interval = QB_POLL_INTERVAL if interval is None else interval
+    deadline = time.time() + timeout
+    while True:
+        if check():
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(interval)
+
+
+def same_path(a, b):
+    return os.path.normpath(a) == os.path.normpath(b)
+
+
+def common_root(names):
+    """Cartella radice comune a tutti i file del torrent, None se assente."""
+    if names and all('/' in n for n in names):
+        roots = {n.split('/')[0] for n in names}
+        if len(roots) == 1:
+            return roots.pop()
+    return None
+
+
+@dataclass(frozen=True)
+class Plan:
+    root: Optional[str]       # cartella radice attuale del torrent
+    rename_to: Optional[str]  # nuovo nome della radice (None = invariata)
+    location: str             # save_path da impostare con setLocation
+    dst_dir: str              # cartella finale dei file
+    already_ok: bool
+
+
+def plan_relocation(names, save_path, base_dir, folder_name):
+    root = common_root(names)
+    dst_dir = os.path.join(base_dir, folder_name)
+    if root:
+        return Plan(
+            root,
+            folder_name if root != folder_name else None,
+            base_dir,
+            dst_dir,
+            same_path(save_path, base_dir) and root == folder_name)
+    return Plan(None, None, dst_dir, dst_dir, same_path(save_path, dst_dir))
+
+
+def find_conflicts(names, save_path, plan):
+    """Percorsi gia' esistenti che l'operazione sovrascriverebbe."""
+    if plan.already_ok:
+        return []
+    targets = []
+    for name in names:
+        parts = name.split('/')[1:] if plan.root else name.split('/')
+        targets.append(os.path.join(plan.dst_dir, *parts))
+        if plan.rename_to:
+            targets.append(os.path.join(save_path, plan.rename_to, *parts))
+    return [t for t in targets if os.path.exists(t)]
+
+
+def prune_empty_tree(path, protected, descend=True):
+    """Rimuove path se contiene solo cartelle vuote e file di metadati.
+
+    Non rimuove mai le cartelle protette, i symlink o file reali. Con
+    descend=False le sottocartelle contano come contenuto.
+    """
+    if (os.path.islink(path) or not os.path.isdir(path)
+            or any(same_path(path, p) for p in protected)):
+        return False
+    removable = True
+    for name in os.listdir(path):
+        full = os.path.join(path, name)
+        if os.path.isdir(full) and not os.path.islink(full):
+            if not (descend and prune_empty_tree(full, protected)):
+                removable = False
+        elif not (os.path.isfile(full) and not os.path.islink(full)
+                  and name.lower() in OS_JUNK_FILES):
+            removable = False
+    if not removable:
+        return False
+    for name in os.listdir(path):
+        os.remove(os.path.join(path, name))
+    os.rmdir(path)
+    return True
+
+
+def cleanup_origin(save_path, plan):
+    """Rimuove le cartelle d'origine svuotate dallo spostamento."""
+    if not (is_within(save_path, FILM_DIR) or is_within(save_path, SERIE_DIR)):
+        return
+    protected = [FILM_DIR, SERIE_DIR, plan.dst_dir, plan.location]
+    for sub in (plan.root, plan.rename_to):
+        if sub:
+            prune_empty_tree(os.path.join(save_path, sub), protected)
+    prune_empty_tree(save_path, protected, descend=False)
+
+
+def apply_plan(hash_, save_path, plan):
+    if plan.rename_to:
+        qb_post("/api/v2/torrents/renameFolder",
+                {"hash": hash_, "oldPath": plan.root,
+                 "newPath": plan.rename_to})
+        prefix = plan.rename_to + '/'
+        if not wait_until(lambda: all(
+                f['name'].startswith(prefix) for f in qb_torrent_files(hash_))):
+            raise RuntimeError("rinomina della cartella non confermata")
+    if not same_path(save_path, plan.location):
+        qb_post("/api/v2/torrents/setLocation",
+                {"hashes": hash_, "location": plan.location})
+        stable = [0]
+
+        def moved():
+            info = qb_torrent_info(hash_)
+            ok = (bool(info)
+                  and same_path(info.get('save_path', ''), plan.location)
+                  and info.get('state') != 'moving')
+            stable[0] = stable[0] + 1 if ok else 0
+            return stable[0] >= QB_STABLE_POLLS
+
+        if not wait_until(moved):
+            raise RuntimeError("spostamento del torrent non confermato")
+
+
+def process_torrent(t, dry_run):
+    """Ritorna True se il torrent viene (o verrebbe) spostato."""
+    content = t.get('content_path', '').rstrip('/')
+    hash_ = t['hash']
     save_path = t['save_path'].rstrip('/')
-    if not content: continue
+    if not content:
+        return False
 
-    is_film  = is_within(save_path, FILM_DIR)  or is_within(content, FILM_DIR)
+    is_film = is_within(save_path, FILM_DIR) or is_within(content, FILM_DIR)
     is_serie = is_within(save_path, SERIE_DIR) or is_within(content, SERIE_DIR)
-    if not is_film and not is_serie: continue
+    if not is_film and not is_serie:
+        return False
 
-    src_files, src_dir = get_files(content)
-    if not src_files: continue
+    try:
+        names = sorted(f['name'] for f in qb_torrent_files(hash_))
+    except QB_ERRORS as e:
+        print(f"❌ Elenco file non leggibile ({t.get('name', hash_)}): {e}")
+        return False
+    videos = [n for n in names if n.lower().endswith(VIDEO_EXTS)]
+    if not videos:
+        return False
 
-    first       = os.path.basename(src_files[0])
+    first = os.path.basename(videos[0])
     title_clean = clean_title(first, is_serie)
-    year        = extract_year(first) if not is_serie else None
-    media       = 'tv' if is_serie else 'movie'
+    year = extract_year(first) if not is_serie else None
+    media = 'tv' if is_serie else 'movie'
 
     tmdb_title, tmdb_year = search_tmdb(title_clean, year, media)
 
@@ -223,29 +340,79 @@ for t in torrents:
         source = "FALLBACK"
 
     base_dir = FILM_DIR if is_film else SERIE_DIR
-    dst_dir  = os.path.join(base_dir, folder_name)
+    plan = plan_relocation(names, save_path, base_dir, folder_name)
 
-    if all(os.path.dirname(f) == dst_dir for f in src_files):
+    if plan.already_ok:
         print(f"⏭️  già OK: {folder_name}")
-        continue
+        return False
 
     print(f"{'🎬' if is_film else '📺'} [{source}] {folder_name}")
-    for f in src_files:
-        print(f"   DA: {f}")
-        print(f"   A:  {dst_dir}/{os.path.basename(f)}")
+    print(f"   DA: {os.path.join(save_path, plan.root) if plan.root else save_path}"
+          f"  ({len(names)} file)")
+    print(f"   A:  {plan.dst_dir}")
     print()
 
-    if not DRY_RUN:
-        os.makedirs(dst_dir, exist_ok=True)
-        for f in src_files:
-            dst = os.path.join(dst_dir, os.path.basename(f))
-            if os.path.exists(dst):
-                print(f"⚠️  Esiste già, salto: {dst}")
-                continue
-            shutil.move(f, dst)
-        qb_post("/api/v2/torrents/setLocation", {"hashes": hash_, "location": dst_dir})
-        if src_dir and os.path.isdir(src_dir) and not os.listdir(src_dir):
-            os.rmdir(src_dir)
-    moved += 1
+    conflicts = find_conflicts(names, save_path, plan)
+    if conflicts:
+        print(f"⚠️  Esiste già, salto: {conflicts[0]}")
+        return False
 
-print(f"✅ {moved} torrent {'da spostare' if DRY_RUN else 'spostati'}")
+    if not dry_run:
+        try:
+            apply_plan(hash_, save_path, plan)
+            cleanup_origin(save_path, plan)
+        except QB_ERRORS as e:
+            print(f"❌ Spostamento fallito ({folder_name}): {e}")
+            return False
+    return True
+
+
+def check_token():
+    if TMDB_TOKEN == "IL_TUO_TMDB_READ_ACCESS_TOKEN":
+        print("❌ TMDB_TOKEN non configurato.")
+        print("   Ottieni il token su: https://www.themoviedb.org/settings/api")
+        print("   Poi impostalo nel file o con: export TMDB_TOKEN=\"eyJ...\"")
+        return False
+    if re.fullmatch(r'[0-9a-fA-F]{32}', TMDB_TOKEN):
+        print("❌ TMDB_TOKEN e' una 'API Key' (v3): TMDB risponderebbe 401 a ogni ricerca.")
+        print("   Serve l'API Read Access Token (quello LUNGO che inizia con 'eyJ').")
+        print("   Lo trovi su: https://www.themoviedb.org/settings/api → 'API Read Access Token'")
+        return False
+    return True
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    dry_run = "--ok" not in argv
+    hash_filter = None
+    if "--hash" in argv:
+        idx = argv.index("--hash")
+        if idx + 1 < len(argv):
+            hash_filter = argv[idx + 1].lower()
+
+    if not check_token():
+        return 1
+
+    qb_login()
+    torrents_path = "/api/v2/torrents/info"
+    if hash_filter:
+        torrents_path += '?' + urllib.parse.urlencode({'hashes': hash_filter})
+    torrents = qb_get_json(torrents_path)
+
+    if hash_filter:
+        torrents = [t for t in torrents if t.get('hash', '').lower() == hash_filter]
+        if not torrents:
+            print(f"❌ Nessun torrent trovato con hash {hash_filter}")
+            return 1
+
+    mode = '[DRY RUN - aggiungi --ok per eseguire]' if dry_run else '[ESECUZIONE REALE]'
+    scope = f'solo hash {hash_filter}' if hash_filter else 'tutti i torrent'
+    print(f"{mode} — {scope}\n")
+
+    moved = sum(1 for t in torrents if process_torrent(t, dry_run))
+    print(f"✅ {moved} torrent {'da spostare' if dry_run else 'spostati'}")
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
