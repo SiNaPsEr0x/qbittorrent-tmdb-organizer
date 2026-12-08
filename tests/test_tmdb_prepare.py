@@ -1,6 +1,7 @@
 import io
 import os
 import tempfile
+import time
 import unittest
 import urllib.error
 from unittest import mock
@@ -209,6 +210,83 @@ class QbittorrentApiTests(unittest.TestCase):
         self.assertEqual(status, 0)
         patched["qb_pause"].assert_called_once_with("abc", "v5.2.3")
         patched["relocate_torrent"].assert_not_called()
+
+
+class CleanupEmptyFoldersTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.film = os.path.join(tmp.name, "FILM")
+        self.serie = os.path.join(tmp.name, "SERIE")
+        os.makedirs(self.film)
+        os.makedirs(self.serie)
+        patcher = mock.patch.multiple(
+            prepare, FILM_DIR=self.film, SERIE_DIR=self.serie,
+            CLEANUP_MIN_AGE=60)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def mkdir(self, base, *parts, age=3600):
+        path = os.path.join(base, *parts)
+        os.makedirs(path, exist_ok=True)
+        # Creare un figlio aggiorna la mtime dei genitori: li invecchio dopo.
+        for depth in range(1, len(parts)):
+            old = time.time() - 3600
+            os.utime(os.path.join(base, *parts[:depth]), (old, old))
+        stamp = time.time() - age
+        os.utime(path, (stamp, stamp))
+        return path
+
+    def run_cleanup(self):
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            prepare.cleanup_empty_folders()
+
+    def test_removes_old_empty_folder(self):
+        path = self.mkdir(self.film, "Movie (2020)")
+        self.run_cleanup()
+        self.assertFalse(os.path.exists(path))
+
+    def test_keeps_recent_empty_folder(self):
+        path = self.mkdir(self.film, "Movie (2020)", age=10)
+        self.run_cleanup()
+        self.assertTrue(os.path.isdir(path))
+
+    def test_removes_nested_empty_folders_in_one_pass(self):
+        show = self.mkdir(self.serie, "Show (2020)")
+        self.mkdir(self.serie, "Show (2020)", "Season 1")
+        self.run_cleanup()
+        self.assertFalse(os.path.exists(show))
+
+    def test_removes_folder_with_only_os_metadata_files(self):
+        path = self.mkdir(self.film, "Movie (2020)")
+        for name in (".DS_Store", "Thumbs.db", "desktop.ini"):
+            open(os.path.join(path, name), "w").close()
+        stamp = time.time() - 3600
+        os.utime(path, (stamp, stamp))
+        self.run_cleanup()
+        self.assertFalse(os.path.exists(path))
+
+    def test_keeps_folder_with_real_content(self):
+        path = self.mkdir(self.serie, "Show (2020)")
+        season = self.mkdir(self.serie, "Show (2020)", "Season 1")
+        open(os.path.join(season, "ep.mkv"), "w").close()
+        self.run_cleanup()
+        self.assertTrue(os.path.isfile(os.path.join(season, "ep.mkv")))
+        self.assertTrue(os.path.isdir(path))
+
+    def test_keeps_empty_branch_with_recent_child(self):
+        show = self.mkdir(self.serie, "Show (2020)")
+        self.mkdir(self.serie, "Show (2020)", "Season 1", age=10)
+        self.run_cleanup()
+        self.assertTrue(os.path.isdir(show))
+
+    def test_never_removes_base_directories(self):
+        stamp = time.time() - 3600
+        os.utime(self.film, (stamp, stamp))
+        os.utime(self.serie, (stamp, stamp))
+        self.run_cleanup()
+        self.assertTrue(os.path.isdir(self.film))
+        self.assertTrue(os.path.isdir(self.serie))
 
 
 if __name__ == "__main__":

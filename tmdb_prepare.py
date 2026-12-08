@@ -34,7 +34,9 @@ TMDB_TOKEN = os.environ.get("TMDB_TOKEN", "IL_TUO_TMDB_READ_ACCESS_TOKEN")
 INBOX_DIR = os.environ.get("INBOX_DIR", "/percorso/alla/tua/cartella")
 FILM_DIR = os.environ.get("FILM_DIR", "/percorso/alla/tua/cartella/FILM")
 SERIE_DIR = os.environ.get("SERIE_DIR", "/percorso/alla/tua/cartella/SERIE")
-CLEANUP_MIN_AGE = 300
+CLEANUP_MIN_AGE = 60
+# File di metadati del sistema operativo: non contano come contenuto.
+CLEANUP_JUNK_FILES = frozenset({'.ds_store', 'thumbs.db', 'desktop.ini'})
 START_AFTER_SET = True
 # Le API accettano i comandi prima che le operazioni siano completate.
 QB_STATE_TIMEOUT = 120
@@ -244,18 +246,45 @@ def classify_torrent(name, route, specific_search=None, multi_search=None):
         'FALLBACK')
 
 
+def _is_junk_file(path):
+    return (os.path.basename(path).lower() in CLEANUP_JUNK_FILES
+            and os.path.isfile(path) and not os.path.islink(path))
+
+
 def cleanup_empty_folders():
+    """Rimuove, dal basso verso l'alto, le cartelle prive di contenuto reale.
+
+    Una cartella e' rimovibile se contiene solo sottocartelle gia' rimosse e
+    file di metadati, e se non e' stata modificata da CLEANUP_MIN_AGE secondi.
+    Le mtime sono lette prima di rimuovere qualsiasi cosa, cosi' la rimozione
+    di una sottocartella non azzera il tempo di attesa della cartella madre.
+    """
     now = time.time()
     for base in [FILM_DIR, SERIE_DIR]:
         if not os.path.isdir(base):
             continue
-        for folder in os.listdir(base):
-            full = os.path.join(base, folder)
+        folders = []
+        for root, dirs, _files in os.walk(base, topdown=False):
+            for name in dirs:
+                full = os.path.join(root, name)
+                if os.path.islink(full):
+                    continue
+                try:
+                    folders.append((full, os.path.getmtime(full)))
+                except OSError:
+                    pass
+        for full, mtime in folders:
             try:
-                if (os.path.isdir(full) and not os.listdir(full)
-                        and now - os.path.getmtime(full) > CLEANUP_MIN_AGE):
-                    os.rmdir(full)
-                    print(f"PULIZIA Cartella vuota rimossa: {folder}")
+                if now - mtime <= CLEANUP_MIN_AGE:
+                    continue
+                entries = [os.path.join(full, e) for e in os.listdir(full)]
+                if not all(_is_junk_file(e) for e in entries):
+                    continue
+                for entry in entries:
+                    os.remove(entry)
+                os.rmdir(full)
+                print(f"PULIZIA Cartella vuota rimossa: "
+                      f"{os.path.relpath(full, base)}")
             except OSError:
                 pass
 

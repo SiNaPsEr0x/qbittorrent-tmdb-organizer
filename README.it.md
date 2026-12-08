@@ -85,9 +85,9 @@ Kodi leggerà automaticamente questa struttura e scaricherà locandine, trame e 
 
 qBittorrent non ha un evento nativo "on torrent deleted", quindi quando cancelli un torrent con i suoi file, la cartella creata da TMDB rimane vuota sul disco.
 
-`tmdb_prepare.py` risolve questo problema in modo intelligente: **ogni volta che aggiungi un nuovo torrent**, prima di fare qualsiasi altra cosa, scansiona le cartelle `FILM/` e `SERIE/` e rimuove automaticamente tutte le cartelle vuote lasciate da cancellazioni precedenti.
+`tmdb_prepare.py` risolve questo problema in modo intelligente: **ogni volta che aggiungi un nuovo torrent**, prima di fare qualsiasi altra cosa, scansiona ricorsivamente le cartelle `FILM/` e `SERIE/` e rimuove automaticamente tutte le cartelle vuote lasciate da cancellazioni precedenti, comprese quelle annidate come una `Season 1/` vuota e la cartella madre. Le cartelle che contengono solo file di metadati del sistema (`.DS_Store`, `Thumbs.db`, `desktop.ini`) sono considerate vuote.
 
-La pulizia avviene per qualsiasi torrent aggiunto (anche fuori da `FILM/`/`SERIE/`). Per sicurezza vengono rimosse solo le cartelle vuote da almeno 5 minuti (`CLEANUP_MIN_AGE`, configurabile): quelle appena create da altri download in avvio non vengono toccate.
+La pulizia avviene per qualsiasi torrent aggiunto (anche fuori da `FILM/`/`SERIE/`). Per sicurezza vengono rimosse solo le cartelle non modificate da almeno 60 secondi (`CLEANUP_MIN_AGE`, configurabile): quelle appena create da altri download in avvio non vengono toccate.
 
 Nessun servizio extra, nessun cron job, nessuna configurazione aggiuntiva. Il semplice atto di aggiungere un nuovo torrent mantiene la libreria pulita. 🧹
 
