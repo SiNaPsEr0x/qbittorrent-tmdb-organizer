@@ -85,9 +85,9 @@ Kodi will automatically read this structure and download posters, plots and meta
 
 qBittorrent has no native "on torrent deleted" event, so when you delete a torrent with its files, the folder created by TMDB remains empty on disk.
 
-`tmdb_prepare.py` solves this intelligently: **every time you add a new torrent**, before doing anything else, it scans the `MOVIES/` and `SERIES/` folders and automatically removes all empty folders left by previous deletions.
+`tmdb_prepare.py` solves this intelligently: **every time you add a new torrent**, before doing anything else, it scans the `MOVIES/` and `SERIES/` folders recursively and automatically removes all empty folders left by previous deletions, including nested ones such as an empty `Season 1/` and its parent. Folders containing only OS metadata files (`.DS_Store`, `Thumbs.db`, `desktop.ini`) count as empty.
 
-Cleanup runs for every added torrent (even outside `MOVIES/`/`SERIES/`). As a safety guard, only folders that have been empty for at least 5 minutes are removed (`CLEANUP_MIN_AGE`, configurable): folders just created by other starting downloads are left alone.
+Cleanup runs for every added torrent (even outside `MOVIES/`/`SERIES/`). As a safety guard, only folders that have not been modified for at least 60 seconds are removed (`CLEANUP_MIN_AGE`, configurable): folders just created by other starting downloads are left alone.
 
 No extra service, no cron job, no additional configuration. The simple act of adding a new torrent keeps the library clean. 🧹
 
