@@ -116,6 +116,13 @@ class RoutingTests(unittest.TestCase):
 
 
 class QbittorrentApiTests(unittest.TestCase):
+    def setUp(self):
+        # Nessun test deve contattare un qBittorrent reale per i conflitti.
+        patcher = mock.patch.object(
+            prepare, "qb_torrent_files", return_value=[])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_requests_include_referer_and_form_content_type(self):
         with mock.patch.object(prepare, "QB_URL", "http://localhost:9999"):
             get_request = prepare.build_qb_request("/api/v2/app/version")
@@ -458,6 +465,111 @@ class CleanupLibraryTests(unittest.TestCase):
             prepare.cleanup_folders()
         self.assertTrue(os.path.isdir(path))
         self.assertIn("Pulizia saltata", out.getvalue())
+
+
+class DestinationConflictTests(unittest.TestCase):
+    """setLocation sovrascrive: se la destinazione ha gia' i file, non spostare."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dst = os.path.join(tmp.name, "Serie Esempio")
+        os.makedirs(self.dst)
+
+    def touch(self, *parts):
+        path = os.path.join(self.dst, *parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb"):
+            pass
+        return path
+
+    def relocate(self, files, save_path="/old"):
+        """Esegue relocate_torrent e ritorna (successo, post, start, output)."""
+        listing = [{"name": name} for name in files]
+        with mock.patch.object(
+                prepare, "wait_torrent_stopped",
+                return_value={"save_path": save_path}), \
+                mock.patch.object(
+                    prepare, "qb_torrent_files",
+                    return_value=listing) as files_api, \
+                mock.patch.object(prepare, "qb_post") as post, \
+                mock.patch.object(prepare, "qb_start") as start, \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            success = prepare.relocate_torrent("abc", self.dst, "v5.2.3")
+        self.files_api = files_api
+        return success, post, start, out.getvalue()
+
+    def test_find_conflicts_lists_existing_final_files(self):
+        existing = self.touch("Ep.mkv")
+        found = prepare.find_destination_conflicts(
+            ["Ep.mkv", "Altro.mkv"], self.dst)
+        self.assertEqual(found, [existing])
+
+    def test_find_conflicts_follows_torrent_root_folder(self):
+        existing = self.touch("Root", "Sub", "Ep.mkv")
+        found = prepare.find_destination_conflicts(
+            ["Root/Sub/Ep.mkv", "Root/Nuovo.mkv"], self.dst)
+        self.assertEqual(found, [existing])
+
+    def test_find_conflicts_sees_incomplete_leftover(self):
+        existing = self.touch("Ep.mkv.!qB")
+        found = prepare.find_destination_conflicts(["Ep.mkv"], self.dst)
+        self.assertEqual(found, [existing])
+
+    def test_find_conflicts_empty_when_destination_is_free(self):
+        self.touch("Altro.mkv")
+        self.assertEqual(
+            prepare.find_destination_conflicts(["Ep.mkv"], self.dst), [])
+
+    def test_conflict_blocks_move_and_start(self):
+        self.touch("Ep.mkv")
+        success, post, start, output = self.relocate(["Ep.mkv"])
+        self.assertFalse(success)
+        post.assert_not_called()
+        start.assert_not_called()
+        self.assertIn("Ep.mkv", output)
+
+    def test_conflict_inside_root_folder_blocks_move(self):
+        self.touch("Root", "Ep.mkv")
+        success, post, start, _ = self.relocate(["Root/Ep.mkv"])
+        self.assertFalse(success)
+        post.assert_not_called()
+        start.assert_not_called()
+
+    def test_free_destination_still_relocates(self):
+        self.touch("Altro.mkv")
+        success, post, start, _ = self.relocate(["Ep.mkv"])
+        self.assertTrue(success)
+        post.assert_called_once_with(
+            "/api/v2/torrents/setLocation",
+            {"hashes": "abc", "location": self.dst})
+        start.assert_called_once_with("abc", "v5.2.3")
+
+    def test_torrent_already_in_destination_skips_check(self):
+        self.touch("Ep.mkv")  # sono i file del torrent stesso
+        success, post, start, _ = self.relocate(["Ep.mkv"], save_path=self.dst)
+        self.assertTrue(success)
+        self.files_api.assert_not_called()
+        post.assert_not_called()
+        start.assert_called_once_with("abc", "v5.2.3")
+
+    def test_unreadable_file_list_warns_and_relocates(self):
+        error = urllib.error.HTTPError(
+            "http://localhost/api/v2/torrents/files",
+            409, "no metadata", {}, io.BytesIO(b""))
+        with mock.patch.object(
+                prepare, "wait_torrent_stopped",
+                return_value={"save_path": "/old"}), \
+                mock.patch.object(
+                    prepare, "qb_torrent_files", side_effect=error), \
+                mock.patch.object(prepare, "qb_post") as post, \
+                mock.patch.object(prepare, "qb_start") as start, \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            success = prepare.relocate_torrent("abc", self.dst, "v5.2.3")
+        self.assertTrue(success)
+        post.assert_called_once()
+        start.assert_called_once()
+        self.assertIn("ATTENZIONE", out.getvalue())
 
 
 if __name__ == "__main__":

@@ -539,12 +539,53 @@ def _http_error_detail(error):
     return f"HTTP {error.code}: {detail}" + (f" ({body})" if body else '')
 
 
+def qb_torrent_files(hash_):
+    return qb_get_json("/api/v2/torrents/files?" +
+                       urllib.parse.urlencode({'hash': hash_}))
+
+
+def find_destination_conflicts(names, dst_dir):
+    """File gia' presenti in dst_dir che lo spostamento sovrascriverebbe.
+
+    Controlla sia il nome finale sia il residuo incompleto ".!qB".
+    """
+    conflicts = []
+    for name in names:
+        target = os.path.join(dst_dir, *name.split('/'))
+        conflicts.extend(
+            path for path in (target, target + '.!qB')
+            if os.path.exists(path))
+    return conflicts
+
+
+def destination_conflict(hash_, dst_dir):
+    """Primo file che bloccherebbe lo spostamento, None se la via e' libera.
+
+    Se l'elenco file non e' leggibile (es. magnet senza metadati) non c'e'
+    nulla da confrontare: avvisa e lascia procedere.
+    """
+    try:
+        names = [f['name'] for f in qb_torrent_files(hash_)]
+    except (urllib.error.URLError, OSError, ValueError, KeyError) as error:
+        print(f"ATTENZIONE Elenco file non leggibile, conflitti non verificati: {error}")
+        return None
+    conflicts = find_destination_conflicts(names, dst_dir)
+    return conflicts[0] if conflicts else None
+
+
 def relocate_torrent(hash_, dst_dir, app_version, start_after_set=True):
     try:
         torrent = wait_torrent_stopped(hash_)
     except (urllib.error.URLError, OSError, RuntimeError, ValueError) as error:
         print(f"ERRORE Verifica arresto torrent fallita: {error}")
         return False
+
+    # setLocation sovrascrive: non spostare sopra file gia' presenti.
+    if not same_path(torrent.get('save_path', ''), dst_dir):
+        conflict = destination_conflict(hash_, dst_dir)
+        if conflict:
+            print(f"ERRORE Esiste gia' nella destinazione, torrent non spostato: {conflict}")
+            return False
 
     try:
         os.makedirs(dst_dir, exist_ok=True)

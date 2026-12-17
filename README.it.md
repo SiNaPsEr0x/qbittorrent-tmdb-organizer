@@ -168,8 +168,16 @@ Ogni attesa ha un limite di 120 secondi (`QB_STATE_TIMEOUT`); errori, torrent no
 presente o destinazione non confermata impediscono l’invio del comando di avvio.
 La cartella temporanea dei download incompleti può differire dal percorso finale.
 
-Questi controlli riducono la sovrapposizione delle operazioni; non risolvono un
-conflitto reale con file esistenti né impediscono attività precedenti allo script.
+Prima dello spostamento lo script confronta anche i file del torrent con la cartella
+di destinazione (compreso un residuo parziale `.!qB`). `setLocation` sovrascrive,
+quindi se un file esiste già il torrent **non viene spostato né avviato**: resta in
+pausa e lo script indica il percorso in conflitto. Risolvi a mano (rimuovi il
+doppione o sposta il torrent altrove) e rilancia lo script. Se qBittorrent non
+riesce a elencare i file del torrent (ad esempio un magnet senza metadati), lo
+script avvisa che i conflitti non sono stati verificati e prosegue.
+
+Questi controlli riducono la sovrapposizione delle operazioni; non impediscono
+attività precedenti allo script.
 
 ### tmdb_organizer.py — Uso manuale o migrazione
 
