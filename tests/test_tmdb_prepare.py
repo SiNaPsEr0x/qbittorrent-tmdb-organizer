@@ -6,6 +6,7 @@ import unittest
 import urllib.error
 from unittest import mock
 
+import tmdb_organizer as organizer
 import tmdb_prepare as prepare
 
 
@@ -465,6 +466,116 @@ class CleanupLibraryTests(unittest.TestCase):
             prepare.cleanup_folders()
         self.assertTrue(os.path.isdir(path))
         self.assertIn("Pulizia saltata", out.getvalue())
+
+
+SCRIPTS = ("tmdb_prepare.py", "tmdb_organizer.py")
+MODULES = (prepare, organizer)
+# Costanti tecniche, non impostazioni: restano nel codice.
+CODE_CONSTANTS = {"INCOMPLETE_SUFFIX", "QB_ERRORS"}
+CONFIG_START = "# == CONFIGURAZIONE"
+CONFIG_END = "# == FINE CONFIGURAZIONE"
+
+
+def _script_text(name):
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, name), encoding="utf-8") as f:
+        return f.read()
+
+
+class ConfigurationBlockTests(unittest.TestCase):
+    """Tutte le impostazioni stanno in un solo blocco, uguale nei due script."""
+
+    def test_config_blocks_are_identical_in_both_scripts(self):
+        blocks = []
+        for name in SCRIPTS:
+            text = _script_text(name)
+            blocks.append(
+                text[text.index(CONFIG_START):text.index(CONFIG_END)])
+        self.assertEqual(blocks[0], blocks[1])
+
+    def test_config_comes_before_shared_logic(self):
+        for name in SCRIPTS:
+            with self.subTest(script=name):
+                text = _script_text(name)
+                self.assertLess(
+                    text.index(CONFIG_END),
+                    text.index("# >>> BLOCCO CONDIVISO"))
+
+    def test_no_settings_outside_config_block(self):
+        import ast
+        for name in SCRIPTS:
+            with self.subTest(script=name):
+                text = _script_text(name)
+                first = text[:text.index(CONFIG_START)].count("\n") + 1
+                last = text[:text.index(CONFIG_END)].count("\n") + 1
+                stray = []
+                for node in ast.parse(text).body:
+                    if not isinstance(node, ast.Assign):
+                        continue
+                    for target in node.targets:
+                        if (isinstance(target, ast.Name)
+                                and target.id.isupper()
+                                and not target.id.startswith("_")
+                                and target.id not in CODE_CONSTANTS
+                                and not first <= node.lineno <= last):
+                            stray.append(target.id)
+                self.assertEqual(stray, [])
+
+    def test_tmdb_language_comes_from_config(self):
+        for module in MODULES:
+            with self.subTest(module=module.__name__), \
+                    mock.patch.object(module, "TMDB_LANGUAGE", "en-US"), \
+                    mock.patch.object(
+                        module, "_tmdb_get",
+                        return_value={"results": []}) as get:
+                module.search_tmdb("Titolo", None, "tv")
+            self.assertEqual(get.call_args.args[1]["language"], "en-US")
+
+    def test_multi_search_language_comes_from_config(self):
+        with mock.patch.object(prepare, "TMDB_LANGUAGE", "en-US"), \
+                mock.patch.object(
+                    prepare, "_tmdb_get",
+                    return_value={"results": []}) as get:
+            prepare.search_tmdb_multi("Titolo", None)
+        self.assertEqual(get.call_args.args[1]["language"], "en-US")
+
+    def test_tmdb_retries_and_delay_come_from_config(self):
+        for module in MODULES:
+            with self.subTest(module=module.__name__), \
+                    mock.patch.object(module, "TMDB_RETRIES", 3), \
+                    mock.patch.object(module, "TMDB_RETRY_DELAY", 7), \
+                    mock.patch.object(
+                        module, "_tmdb_get", side_effect=OSError("down")) as get, \
+                    mock.patch.object(module.time, "sleep") as sleep, \
+                    mock.patch("sys.stdout", new_callable=io.StringIO):
+                module.search_tmdb("Titolo", None, "tv")
+            self.assertEqual(get.call_count, 3)
+            self.assertEqual(
+                [c.args[0] for c in sleep.call_args_list], [7, 7])
+
+    def test_tmdb_http_timeout_comes_from_config(self):
+        for module in MODULES:
+            response = mock.MagicMock()
+            response.__enter__.return_value = io.StringIO("{}")
+            with self.subTest(module=module.__name__), \
+                    mock.patch.object(module, "TMDB_HTTP_TIMEOUT", 31), \
+                    mock.patch.object(
+                        module.urllib.request, "urlopen",
+                        return_value=response) as urlopen:
+                module._tmdb_get("/search/tv", {"query": "x"})
+            self.assertEqual(urlopen.call_args.kwargs["timeout"], 31)
+
+    def test_qb_http_timeout_comes_from_config(self):
+        for module in MODULES:
+            response = mock.MagicMock()
+            response.__enter__.return_value = io.StringIO("[]")
+            opener = mock.MagicMock()
+            opener.open.return_value = response
+            with self.subTest(module=module.__name__), \
+                    mock.patch.object(module, "QB_HTTP_TIMEOUT", 44), \
+                    mock.patch.object(module, "_opener", opener):
+                module.qb_get_json("/api/v2/torrents/info")
+            self.assertEqual(opener.open.call_args.kwargs["timeout"], 44)
 
 
 class DestinationConflictTests(unittest.TestCase):

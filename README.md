@@ -110,8 +110,15 @@ No extra service, no cron job, no additional configuration. The simple act of ad
 
 ## ⚙️ Configuration
 
-Open the scripts and edit the **CONFIGURATION** section. `INBOX_DIR` is used by
-`tmdb_prepare.py` for torrents that need automatic classification:
+Every setting lives in one **CONFIGURATION** block, at the same place at the top
+of both scripts (between `# == CONFIGURAZIONE` and `# == FINE CONFIGURAZIONE`).
+The block is identical in `tmdb_prepare.py` and `tmdb_organizer.py` (a test checks
+it) and nothing else in the code is a setting: to change behaviour, edit only that
+block and copy it over when you update the scripts. Besides the folders below it
+holds the qBittorrent and TMDB timeouts and retries (`QB_*`, `TMDB_*`), the TMDB
+language, `START_AFTER_SET`, `CLEANUP_MIN_AGE` and the video extensions.
+`INBOX_DIR` is used by `tmdb_prepare.py` for torrents that need automatic
+classification:
 
 ```python
 QB_URL     = "http://localhost:8080"           # qBittorrent Web UI URL and port
