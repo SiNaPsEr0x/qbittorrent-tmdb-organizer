@@ -11,6 +11,7 @@ class Tests(unittest.TestCase):
     def setUp(self):
         self.sleep = patch.object(m.time, 'sleep').start()
         self.clock = patch.object(m.time, 'monotonic', side_effect=range(10000)).start()
+        patch.object(m, 'qb_torrent_files', return_value=[]).start()
         self.addCleanup(patch.stopall)
 
     def test_stop_waits_for_three_stable_reads(self):

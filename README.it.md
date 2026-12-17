@@ -110,8 +110,16 @@ Nessun servizio extra, nessun cron job, nessuna configurazione aggiuntiva. Il se
 
 ## ⚙️ Configurazione
 
-Apri gli script e modifica la sezione **CONFIGURAZIONE**. `INBOX_DIR` viene
-usata da `tmdb_prepare.py` per i torrent da classificare automaticamente:
+Tutte le impostazioni stanno in un unico blocco **CONFIGURAZIONE**, nello stesso
+punto in cima a entrambi gli script (tra `# == CONFIGURAZIONE` e
+`# == FINE CONFIGURAZIONE`). Il blocco è identico in `tmdb_prepare.py` e
+`tmdb_organizer.py` (lo verifica un test) e nel resto del codice non c’è nessuna
+impostazione: per cambiare il comportamento modifica solo quel blocco e copialo
+quando aggiorni gli script. Oltre alle cartelle qui sotto contiene timeout e
+tentativi di qBittorrent e TMDB (`QB_*`, `TMDB_*`), la lingua TMDB,
+`START_AFTER_SET`, `CLEANUP_MIN_AGE` e le estensioni video.
+`INBOX_DIR` viene usata da `tmdb_prepare.py` per i torrent da classificare
+automaticamente:
 
 ```python
 QB_URL     = "http://localhost:8080"          # URL e porta della Web UI qBittorrent
@@ -168,8 +176,16 @@ Ogni attesa ha un limite di 120 secondi (`QB_STATE_TIMEOUT`); errori, torrent no
 presente o destinazione non confermata impediscono l’invio del comando di avvio.
 La cartella temporanea dei download incompleti può differire dal percorso finale.
 
-Questi controlli riducono la sovrapposizione delle operazioni; non risolvono un
-conflitto reale con file esistenti né impediscono attività precedenti allo script.
+Prima dello spostamento lo script confronta anche i file del torrent con la cartella
+di destinazione (compreso un residuo parziale `.!qB`). `setLocation` sovrascrive,
+quindi se un file esiste già il torrent **non viene spostato né avviato**: resta in
+pausa e lo script indica il percorso in conflitto. Risolvi a mano (rimuovi il
+doppione o sposta il torrent altrove) e rilancia lo script. Se qBittorrent non
+riesce a elencare i file del torrent (ad esempio un magnet senza metadati), lo
+script avvisa che i conflitti non sono stati verificati e prosegue.
+
+Questi controlli riducono la sovrapposizione delle operazioni; non impediscono
+attività precedenti allo script.
 
 ### tmdb_organizer.py — Uso manuale o migrazione
 

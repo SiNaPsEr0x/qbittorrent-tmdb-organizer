@@ -110,8 +110,15 @@ No extra service, no cron job, no additional configuration. The simple act of ad
 
 ## ⚙️ Configuration
 
-Open the scripts and edit the **CONFIGURATION** section. `INBOX_DIR` is used by
-`tmdb_prepare.py` for torrents that need automatic classification:
+Every setting lives in one **CONFIGURATION** block, at the same place at the top
+of both scripts (between `# == CONFIGURAZIONE` and `# == FINE CONFIGURAZIONE`).
+The block is identical in `tmdb_prepare.py` and `tmdb_organizer.py` (a test checks
+it) and nothing else in the code is a setting: to change behaviour, edit only that
+block and copy it over when you update the scripts. Besides the folders below it
+holds the qBittorrent and TMDB timeouts and retries (`QB_*`, `TMDB_*`), the TMDB
+language, `START_AFTER_SET`, `CLEANUP_MIN_AGE` and the video extensions.
+`INBOX_DIR` is used by `tmdb_prepare.py` for torrents that need automatic
+classification:
 
 ```python
 QB_URL     = "http://localhost:8080"           # qBittorrent Web UI URL and port
@@ -167,8 +174,16 @@ path is already correct. Each wait has a 120-second timeout (`QB_STATE_TIMEOUT`)
 errors, a missing torrent, or an unconfirmed destination prevent the start command.
 A temporary incomplete-download folder may differ from the final save path.
 
-These checks reduce overlapping operations; they do not resolve an actual
-existing-file conflict or prevent activity before the hook starts.
+Before moving, the script also checks the torrent's files against the destination
+folder (including a leftover `.!qB` partial file). `setLocation` overwrites, so if
+any file already exists there the torrent is **not moved or started**: it stays
+paused and the script reports the conflicting path. Resolve it by hand (remove the
+duplicate or move the torrent elsewhere) and run the script again. If qBittorrent
+cannot list the torrent's files (for example a magnet link without metadata yet),
+the script warns that conflicts were not checked and carries on.
+
+These checks reduce overlapping operations; they do not prevent activity before
+the hook starts.
 
 ### tmdb_organizer.py — Manual use or migration
 

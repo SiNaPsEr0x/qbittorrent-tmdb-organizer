@@ -6,6 +6,7 @@ import unittest
 import urllib.error
 from unittest import mock
 
+import tmdb_organizer as organizer
 import tmdb_prepare as prepare
 
 
@@ -116,6 +117,13 @@ class RoutingTests(unittest.TestCase):
 
 
 class QbittorrentApiTests(unittest.TestCase):
+    def setUp(self):
+        # Nessun test deve contattare un qBittorrent reale per i conflitti.
+        patcher = mock.patch.object(
+            prepare, "qb_torrent_files", return_value=[])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_requests_include_referer_and_form_content_type(self):
         with mock.patch.object(prepare, "QB_URL", "http://localhost:9999"):
             get_request = prepare.build_qb_request("/api/v2/app/version")
@@ -458,6 +466,221 @@ class CleanupLibraryTests(unittest.TestCase):
             prepare.cleanup_folders()
         self.assertTrue(os.path.isdir(path))
         self.assertIn("Pulizia saltata", out.getvalue())
+
+
+SCRIPTS = ("tmdb_prepare.py", "tmdb_organizer.py")
+MODULES = (prepare, organizer)
+# Costanti tecniche, non impostazioni: restano nel codice.
+CODE_CONSTANTS = {"INCOMPLETE_SUFFIX", "QB_ERRORS"}
+CONFIG_START = "# == CONFIGURAZIONE"
+CONFIG_END = "# == FINE CONFIGURAZIONE"
+
+
+def _script_text(name):
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, name), encoding="utf-8") as f:
+        return f.read()
+
+
+class ConfigurationBlockTests(unittest.TestCase):
+    """Tutte le impostazioni stanno in un solo blocco, uguale nei due script."""
+
+    def test_config_blocks_are_identical_in_both_scripts(self):
+        blocks = []
+        for name in SCRIPTS:
+            text = _script_text(name)
+            blocks.append(
+                text[text.index(CONFIG_START):text.index(CONFIG_END)])
+        self.assertEqual(blocks[0], blocks[1])
+
+    def test_config_comes_before_shared_logic(self):
+        for name in SCRIPTS:
+            with self.subTest(script=name):
+                text = _script_text(name)
+                self.assertLess(
+                    text.index(CONFIG_END),
+                    text.index("# >>> BLOCCO CONDIVISO"))
+
+    def test_no_settings_outside_config_block(self):
+        import ast
+        for name in SCRIPTS:
+            with self.subTest(script=name):
+                text = _script_text(name)
+                first = text[:text.index(CONFIG_START)].count("\n") + 1
+                last = text[:text.index(CONFIG_END)].count("\n") + 1
+                stray = []
+                for node in ast.parse(text).body:
+                    if not isinstance(node, ast.Assign):
+                        continue
+                    for target in node.targets:
+                        if (isinstance(target, ast.Name)
+                                and target.id.isupper()
+                                and not target.id.startswith("_")
+                                and target.id not in CODE_CONSTANTS
+                                and not first <= node.lineno <= last):
+                            stray.append(target.id)
+                self.assertEqual(stray, [])
+
+    def test_tmdb_language_comes_from_config(self):
+        for module in MODULES:
+            with self.subTest(module=module.__name__), \
+                    mock.patch.object(module, "TMDB_LANGUAGE", "en-US"), \
+                    mock.patch.object(
+                        module, "_tmdb_get",
+                        return_value={"results": []}) as get:
+                module.search_tmdb("Titolo", None, "tv")
+            self.assertEqual(get.call_args.args[1]["language"], "en-US")
+
+    def test_multi_search_language_comes_from_config(self):
+        with mock.patch.object(prepare, "TMDB_LANGUAGE", "en-US"), \
+                mock.patch.object(
+                    prepare, "_tmdb_get",
+                    return_value={"results": []}) as get:
+            prepare.search_tmdb_multi("Titolo", None)
+        self.assertEqual(get.call_args.args[1]["language"], "en-US")
+
+    def test_tmdb_retries_and_delay_come_from_config(self):
+        for module in MODULES:
+            with self.subTest(module=module.__name__), \
+                    mock.patch.object(module, "TMDB_RETRIES", 3), \
+                    mock.patch.object(module, "TMDB_RETRY_DELAY", 7), \
+                    mock.patch.object(
+                        module, "_tmdb_get", side_effect=OSError("down")) as get, \
+                    mock.patch.object(module.time, "sleep") as sleep, \
+                    mock.patch("sys.stdout", new_callable=io.StringIO):
+                module.search_tmdb("Titolo", None, "tv")
+            self.assertEqual(get.call_count, 3)
+            self.assertEqual(
+                [c.args[0] for c in sleep.call_args_list], [7, 7])
+
+    def test_tmdb_http_timeout_comes_from_config(self):
+        for module in MODULES:
+            response = mock.MagicMock()
+            response.__enter__.return_value = io.StringIO("{}")
+            with self.subTest(module=module.__name__), \
+                    mock.patch.object(module, "TMDB_HTTP_TIMEOUT", 31), \
+                    mock.patch.object(
+                        module.urllib.request, "urlopen",
+                        return_value=response) as urlopen:
+                module._tmdb_get("/search/tv", {"query": "x"})
+            self.assertEqual(urlopen.call_args.kwargs["timeout"], 31)
+
+    def test_qb_http_timeout_comes_from_config(self):
+        for module in MODULES:
+            response = mock.MagicMock()
+            response.__enter__.return_value = io.StringIO("[]")
+            opener = mock.MagicMock()
+            opener.open.return_value = response
+            with self.subTest(module=module.__name__), \
+                    mock.patch.object(module, "QB_HTTP_TIMEOUT", 44), \
+                    mock.patch.object(module, "_opener", opener):
+                module.qb_get_json("/api/v2/torrents/info")
+            self.assertEqual(opener.open.call_args.kwargs["timeout"], 44)
+
+
+class DestinationConflictTests(unittest.TestCase):
+    """setLocation sovrascrive: se la destinazione ha gia' i file, non spostare."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dst = os.path.join(tmp.name, "Serie Esempio")
+        os.makedirs(self.dst)
+
+    def touch(self, *parts):
+        path = os.path.join(self.dst, *parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb"):
+            pass
+        return path
+
+    def relocate(self, files, save_path="/old"):
+        """Esegue relocate_torrent e ritorna (successo, post, start, output)."""
+        listing = [{"name": name} for name in files]
+        with mock.patch.object(
+                prepare, "wait_torrent_stopped",
+                return_value={"save_path": save_path}), \
+                mock.patch.object(
+                    prepare, "qb_torrent_files",
+                    return_value=listing) as files_api, \
+                mock.patch.object(prepare, "qb_post") as post, \
+                mock.patch.object(prepare, "qb_start") as start, \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            success = prepare.relocate_torrent("abc", self.dst, "v5.2.3")
+        self.files_api = files_api
+        return success, post, start, out.getvalue()
+
+    def test_find_conflicts_lists_existing_final_files(self):
+        existing = self.touch("Ep.mkv")
+        found = prepare.find_destination_conflicts(
+            ["Ep.mkv", "Altro.mkv"], self.dst)
+        self.assertEqual(found, [existing])
+
+    def test_find_conflicts_follows_torrent_root_folder(self):
+        existing = self.touch("Root", "Sub", "Ep.mkv")
+        found = prepare.find_destination_conflicts(
+            ["Root/Sub/Ep.mkv", "Root/Nuovo.mkv"], self.dst)
+        self.assertEqual(found, [existing])
+
+    def test_find_conflicts_sees_incomplete_leftover(self):
+        existing = self.touch("Ep.mkv.!qB")
+        found = prepare.find_destination_conflicts(["Ep.mkv"], self.dst)
+        self.assertEqual(found, [existing])
+
+    def test_find_conflicts_empty_when_destination_is_free(self):
+        self.touch("Altro.mkv")
+        self.assertEqual(
+            prepare.find_destination_conflicts(["Ep.mkv"], self.dst), [])
+
+    def test_conflict_blocks_move_and_start(self):
+        self.touch("Ep.mkv")
+        success, post, start, output = self.relocate(["Ep.mkv"])
+        self.assertFalse(success)
+        post.assert_not_called()
+        start.assert_not_called()
+        self.assertIn("Ep.mkv", output)
+
+    def test_conflict_inside_root_folder_blocks_move(self):
+        self.touch("Root", "Ep.mkv")
+        success, post, start, _ = self.relocate(["Root/Ep.mkv"])
+        self.assertFalse(success)
+        post.assert_not_called()
+        start.assert_not_called()
+
+    def test_free_destination_still_relocates(self):
+        self.touch("Altro.mkv")
+        success, post, start, _ = self.relocate(["Ep.mkv"])
+        self.assertTrue(success)
+        post.assert_called_once_with(
+            "/api/v2/torrents/setLocation",
+            {"hashes": "abc", "location": self.dst})
+        start.assert_called_once_with("abc", "v5.2.3")
+
+    def test_torrent_already_in_destination_skips_check(self):
+        self.touch("Ep.mkv")  # sono i file del torrent stesso
+        success, post, start, _ = self.relocate(["Ep.mkv"], save_path=self.dst)
+        self.assertTrue(success)
+        self.files_api.assert_not_called()
+        post.assert_not_called()
+        start.assert_called_once_with("abc", "v5.2.3")
+
+    def test_unreadable_file_list_warns_and_relocates(self):
+        error = urllib.error.HTTPError(
+            "http://localhost/api/v2/torrents/files",
+            409, "no metadata", {}, io.BytesIO(b""))
+        with mock.patch.object(
+                prepare, "wait_torrent_stopped",
+                return_value={"save_path": "/old"}), \
+                mock.patch.object(
+                    prepare, "qb_torrent_files", side_effect=error), \
+                mock.patch.object(prepare, "qb_post") as post, \
+                mock.patch.object(prepare, "qb_start") as start, \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            success = prepare.relocate_torrent("abc", self.dst, "v5.2.3")
+        self.assertTrue(success)
+        post.assert_called_once()
+        start.assert_called_once()
+        self.assertIn("ATTENZIONE", out.getvalue())
 
 
 if __name__ == "__main__":

@@ -11,14 +11,12 @@
 #         qBittorrent sostituisce %I con l'hash del torrent appena completato
 #         così lo script processa solo quello invece di tutti.
 #
-# CONFIGURAZIONE:
-#   1. Imposta QB_URL con l'indirizzo della tua Web UI qBittorrent
-#      Se la Web UI richiede credenziali: export QB_USER="utente" QB_PASS="password"
-#   2. Imposta TMDB_TOKEN con il tuo "API Read Access Token" da
-#      themoviedb.org/settings/api: e' quello LUNGO che inizia con "eyJ".
-#      NON usare la "API Key" corta (32 caratteri): non funziona.
-#      In alternativa esportalo come variabile d'ambiente: export TMDB_TOKEN="eyJ..."
-#   3. Imposta FILM_DIR e SERIE_DIR con i percorsi delle tue cartelle
+# CONFIGURAZIONE: tutto nel blocco "CONFIGURAZIONE" qui sotto, identico in
+#   tmdb_prepare.py. Imposta almeno QB_URL, TMDB_TOKEN, FILM_DIR e SERIE_DIR.
+#   Se la Web UI richiede credenziali: export QB_USER="utente" QB_PASS="password"
+#   TMDB_TOKEN: "API Read Access Token" LUNGO (inizia con "eyJ") da
+#   themoviedb.org/settings/api, NON la "API Key" corta (32 caratteri).
+#   In alternativa esportalo: export TMDB_TOKEN="eyJ..."
 #
 # STRUTTURA RISULTANTE:
 #   <FILM_DIR>/Titolo Film (Anno)/file.mkv
@@ -38,31 +36,51 @@ import re, os, shutil, stat, unicodedata, urllib.parse, urllib.request, urllib.e
 from dataclasses import dataclass
 from typing import Optional
 
-# ── CONFIGURAZIONE ────────────────────────────────────────────────────────────
-QB_URL     = "http://localhost:8080".rstrip("/") # URL Web UI qBittorrent
-QB_USER    = os.environ.get("QB_USER", "")    # vuoto se la Web UI non richiede login
-QB_PASS    = os.environ.get("QB_PASS", "")
-TMDB_TOKEN = os.environ.get("TMDB_TOKEN", "IL_TUO_TMDB_READ_ACCESS_TOKEN")
-FILM_DIR   = "/percorso/alla/tua/cartella/FILM"   # es. /mnt/Download/FILM
-SERIE_DIR  = "/percorso/alla/tua/cartella/SERIE"  # es. /mnt/Download/SERIE
-CLEANUP_MIN_AGE = 60  # secondi senza modifiche prima di rimuovere una cartella
-# ─────────────────────────────────────────────────────────────────────────────
+# == CONFIGURAZIONE ==========================================================
+# Modifica SOLO questo blocco: e' identico in tmdb_prepare.py e
+# tmdb_organizer.py (un test lo verifica) e nel codice non c'e' nessuna
+# impostazione. Le voci con os.environ.get(...) si possono anche fissare con
+# una variabile d'ambiente, consigliato per credenziali e token.
 
-# Le API accettano i comandi prima che le operazioni siano completate.
-QB_STATE_TIMEOUT = 120
-QB_POLL_INTERVAL = 1
-QB_STABLE_POLLS = 3
+# -- qBittorrent
+QB_URL = os.environ.get("QB_URL", "http://localhost:8080").rstrip("/")  # Web UI
+QB_USER = os.environ.get("QB_USER", "")  # vuoto se la Web UI non chiede login
+QB_PASS = os.environ.get("QB_PASS", "")
+QB_HTTP_TIMEOUT = 10      # secondi per ogni richiesta alla Web UI
+QB_STATE_TIMEOUT = 120    # secondi massimi per stato/spostamento del torrent
+QB_POLL_INTERVAL = 1      # secondi tra due letture dello stato
+QB_STABLE_POLLS = 3       # letture consecutive uguali per confermare
+QB_LOOKUP_ATTEMPTS = 10   # ricerche del torrent appena aggiunto (prepare)
+
+# -- TMDB
+# "API Read Access Token" LUNGO (inizia con "eyJ"), non la API Key da 32 caratteri.
+TMDB_TOKEN = os.environ.get("TMDB_TOKEN", "IL_TUO_TMDB_READ_ACCESS_TOKEN")
+TMDB_LANGUAGE = "it-IT"   # lingua dei titoli usati per le cartelle
+TMDB_HTTP_TIMEOUT = 8     # secondi per ogni richiesta a TMDB
+TMDB_RETRIES = 2          # tentativi per ogni ricerca
+TMDB_RETRY_DELAY = 2      # secondi tra due tentativi
+
+# -- Cartelle
+INBOX_DIR = os.environ.get("INBOX_DIR", "/percorso/alla/tua/cartella")  # prepare
+FILM_DIR = os.environ.get("FILM_DIR", "/percorso/alla/tua/cartella/FILM")
+SERIE_DIR = os.environ.get("SERIE_DIR", "/percorso/alla/tua/cartella/SERIE")
+
+# -- Comportamento
+START_AFTER_SET = True    # avvia il torrent dopo la destinazione (prepare)
+CLEANUP_MIN_AGE = 60      # secondi senza modifiche prima di rimuovere una cartella
+# Estensioni video: una cartella che ne contiene almeno uno non viene rimossa.
+VIDEO_EXTS = ('.mkv', '.mp4', '.avi', '.m4v', '.mov', '.wmv', '.ts',
+              '.m2ts', '.mpg', '.mpeg', '.webm', '.flv', '.vob', '.iso')
+# File di metadati del sistema operativo, ignorati nella pulizia.
+CLEANUP_JUNK_FILES = frozenset({'.ds_store', 'thumbs.db', 'desktop.ini'})
+# == FINE CONFIGURAZIONE =====================================================
 
 # >>> BLOCCO CONDIVISO: identico in tmdb_prepare.py e tmdb_organizer.py.
 # Un test verifica che i due script restino allineati: modificali insieme.
 
-# Estensioni video: una cartella che ne contiene almeno uno non viene rimossa.
-VIDEO_EXTS = ('.mkv', '.mp4', '.avi', '.m4v', '.mov', '.wmv', '.ts',
-              '.m2ts', '.mpg', '.mpeg', '.webm', '.flv', '.vob', '.iso')
-# Suffisso di qBittorrent per i file incompleti ("Aggiungi .!qB").
+# Suffisso di qBittorrent per i file incompleti ("Aggiungi .!qB"): costante
+# tecnica, non una impostazione.
 INCOMPLETE_SUFFIX = '.!qb'
-# File di metadati del sistema operativo.
-CLEANUP_JUNK_FILES = frozenset({'.ds_store', 'thumbs.db', 'desktop.ini'})
 
 _SERIES_MARKER_RE = re.compile(
     r"""(?ix)
@@ -159,13 +177,14 @@ def _tmdb_get(path, params):
     url += '?' + urllib.parse.urlencode(params)
     req = urllib.request.Request(
         url, headers={'Authorization': f'Bearer {TMDB_TOKEN}'})
-    with urllib.request.urlopen(req, timeout=8) as response:
+    with urllib.request.urlopen(req, timeout=TMDB_HTTP_TIMEOUT) as response:
         return json.load(response)
 
 
-def search_tmdb(title, year=None, media='movie', retries=2):
+def search_tmdb(title, year=None, media='movie', retries=None):
     """Ritorna (titolo, anno) del risultato TMDB, oppure (None, None)."""
-    params = {'query': title, 'language': 'it-IT'}
+    retries = TMDB_RETRIES if retries is None else retries
+    params = {'query': title, 'language': TMDB_LANGUAGE}
     if year and media == 'movie':
         params['year'] = year
     for attempt in range(retries):
@@ -177,7 +196,7 @@ def search_tmdb(title, year=None, media='movie', retries=2):
             return result.get('title') or result.get('name'), result_year(result)
         except Exception as error:
             if attempt < retries - 1:
-                time.sleep(2)
+                time.sleep(TMDB_RETRY_DELAY)
                 continue
             print(f"ATTENZIONE Ricerca TMDB fallita ({error})")
     return None, None
@@ -347,15 +366,15 @@ def build_qb_request(path, data=None):
 
 def qb_post(path, data):
     req = build_qb_request(path, data)
-    with _opener.open(req, timeout=10) as r:
+    with _opener.open(req, timeout=QB_HTTP_TIMEOUT) as r:
         return r.read().decode()
 
 def qb_get_json(path):
-    with _opener.open(build_qb_request(path), timeout=10) as r:
+    with _opener.open(build_qb_request(path), timeout=QB_HTTP_TIMEOUT) as r:
         return json.load(r)
 
 def qb_get_text(path):
-    with _opener.open(build_qb_request(path), timeout=10) as r:
+    with _opener.open(build_qb_request(path), timeout=QB_HTTP_TIMEOUT) as r:
         return r.read().decode()
 
 def qb_login():
